@@ -1,12 +1,27 @@
-{% load incident_extras %}{% if roi %}
+{% load incident_extras %}{% if roi is not None %}
 <div class="roi-card">
     <div class="roi-title">knowledge-base baseline vs measured tool time</div>
-    <div class="roi-line roi-class"><span>runbook</span><span class="roi-value">{{ roi.runbook_class|default:"unknown" }}</span></div>
-    {% for item in roi.breakdown %}
-    <div class="roi-line roi-item"><span>{{ item.item }}{% if item.count is not None and item.count != "" %} &times;{{ item.count }}{% endif %}</span><span class="roi-value">{{ item.minutes|mins2 }} min</span></div>
-    {% endfor %}
-    <div class="roi-line roi-tooltime"><span>measured tool time</span><span class="roi-value">{% if roi.tool_time_minutes is not None %}{{ roi.tool_time_minutes|mins4 }} min{% else %}unavailable{% endif %}</span></div>
-    <div class="roi-line roi-saved"><span>time saved</span><span class="roi-value">{% if roi.time_saved_minutes is not None %}{{ roi.time_saved_minutes|mins2 }} min{% else %}unavailable{% endif %}</span></div>
+    <div class="roi-line roi-base"><span>manual base <span class="roi-attr">(runbook knowledge base)</span></span><span class="roi-value">{% if roi.manual_base_minutes|is_number %}{{ roi.manual_base_minutes|mins2 }} min{% else %}unavailable{% endif %}</span></div>
+    <div class="roi-line"><span>agent time</span><span class="roi-value">{% if roi.agent_seconds|is_number %}{{ roi.agent_seconds|secs1 }} s{% else %}unavailable{% endif %}</span></div>
+    <div class="roi-line"><span>tool time</span><span class="roi-value">{% if roi.tool_seconds|is_number %}{{ roi.tool_seconds|secs1 }} s{% else %}unavailable{% endif %}</span></div>
+    <div class="roi-line"><span>approval wait</span><span class="roi-value">{% if roi.approval_wait_seconds|is_number %}{{ roi.approval_wait_seconds|secs1 }} s{% else %}unavailable{% endif %}</span></div>
+    {% with sig=roi.adjustment_factors.signature_adjustment %}
+    <div class="roi-line roi-adj"><span>adj &middot; error signatures</span><span class="roi-value">{% if sig|is_number %}{{ sig|mins2 }} min{% else %}&mdash;{% endif %}</span></div>
+    {% endwith %}
+    {% with svc=roi.adjustment_factors.service_adjustment %}
+    <div class="roi-line roi-adj"><span>adj &middot; cross-service</span><span class="roi-value">{% if svc|is_number %}{{ svc|mins2 }} min{% else %}&mdash;{% endif %}</span></div>
+    {% endwith %}
+    {% with conf=roi.adjustment_factors.confidence_adjustment %}
+    <div class="roi-line roi-adj"><span>adj &middot; confidence credit</span><span class="roi-value">{% if conf|is_number %}{{ conf|mins2 }} min{% else %}&mdash;{% endif %}</span></div>
+    {% endwith %}
+    {% if roi.time_saved_minutes|is_number %}
+    <div class="roi-line roi-saved{% if roi.time_saved_minutes|is_negative %} roi-negative{% endif %}">
+        <span>time saved{% if roi.time_saved_minutes|is_negative %} <span class="warn-glyph" aria-hidden="true">&#9888;</span>{% endif %}</span>
+        <span class="roi-value">{{ roi.time_saved_minutes|mins2 }} min</span>
+    </div>
+    {% else %}
+    <div class="roi-line roi-saved"><span>time saved</span><span class="roi-value">unavailable</span></div>
+    {% endif %}
 </div>
 {% else %}
 <div class="roi-card roi-unavailable"><span class="roi-value">time saved: unavailable</span></div>

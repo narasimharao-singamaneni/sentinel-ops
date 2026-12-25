@@ -4,7 +4,11 @@ Each scenario function returns a dict with:
 - scenario: str — the scenario name
 - success: bool — whether the scenario executed as expected
 - status_codes: list[int] — HTTP status codes observed
-- otel_signals: list[str] — OTel span descriptions or error signals detected
+- expected_signals: list[str] — DECLARED expected signals keyed to the
+  scenario's observable outcome. This is a declaration contract, NOT
+  harness-detected telemetry: the harness observes no spans itself, and
+  the test suite validates these declarations against the real span
+  exporter (InMemorySpanExporter) — see chaos/test_chaos_harness.py.
 - message: str — human-readable summary
 """
 
@@ -30,7 +34,7 @@ async def scenario_db_latency(client: AsyncClient, delay: float = 3.0) -> dict:
             "scenario": "db_latency",
             "success": resp.status_code == 200,
             "status_codes": [resp.status_code],
-            "otel_signals": ["span.high_duration"] if resp.status_code == 200 else [],
+            "expected_signals": ["span.high_duration"] if resp.status_code == 200 else [],
             "message": f"DB latency simulated: response in {resp.elapsed.total_seconds():.2f}s" if resp.status_code == 200 else f"Failed: {resp.status_code}",
         }
     except asyncio.TimeoutError:
@@ -38,7 +42,7 @@ async def scenario_db_latency(client: AsyncClient, delay: float = 3.0) -> dict:
             "scenario": "db_latency",
             "success": False,
             "status_codes": [],
-            "otel_signals": [],
+            "expected_signals": [],
             "message": "Request timed out (expected for extreme delays)",
         }
 
@@ -71,7 +75,7 @@ async def scenario_pool_exhaustion(client: AsyncClient) -> dict:
         "scenario": "pool_exhaustion",
         "success": has_503,
         "status_codes": sorted(status_codes),
-        "otel_signals": ["span.error_503"] if has_503 else [],
+        "expected_signals": ["span.error_503"] if has_503 else [],
         "message": f"Pool exhaustion: {status_codes.count(503)} of 15 requests got 503" if has_503 else "Pool not exhausted (all succeeded)",
     }
 
@@ -104,7 +108,7 @@ async def scenario_slow_unindexed_search(client: AsyncClient) -> dict:
         "scenario": "slow_unindexed_search",
         "success": resp.status_code == 200 and data.get("total", 0) >= 200,
         "status_codes": [resp.status_code],
-        "otel_signals": ["span.slow_query"] if resp.status_code == 200 else [],
+        "expected_signals": ["span.slow_query"] if resp.status_code == 200 else [],
         "message": f"Large scan returned {data.get('total', 0)} workers" if resp.status_code == 200 else f"Failed: {resp.status_code}",
     }
 
@@ -129,7 +133,7 @@ async def scenario_cache_staleness(client: AsyncClient, db_session=None) -> dict
             "scenario": "cache_staleness",
             "success": False,
             "status_codes": [resp.status_code],
-            "otel_signals": [],
+            "expected_signals": [],
             "message": f"Failed to create worker: {resp.status_code}",
         }
 
@@ -162,7 +166,7 @@ async def scenario_cache_staleness(client: AsyncClient, db_session=None) -> dict
         "scenario": "cache_staleness",
         "success": is_stale,  # Scenario succeeds if we see stale data
         "status_codes": [resp_after.status_code],
-        "otel_signals": ["cache.stale_read"] if is_stale else [],
+        "expected_signals": ["cache.stale_read"] if is_stale else [],
         "message": f"Cache staleness detected: API returned '{cached_name}' (expected 'mutated_via_db')" if is_stale else "Cache was refreshed (no staleness detected)",
     }
 
@@ -194,7 +198,7 @@ async def scenario_retry_storm(client: AsyncClient) -> dict:
         "scenario": "retry_storm",
         "success": failures > 0,  # Scenario succeeds if some requests failed
         "status_codes": sorted(status_codes),
-        "otel_signals": ["span.error_503"] if failures > 0 else [],
+        "expected_signals": ["span.error_503"] if failures > 0 else [],
         "message": f"Retry storm: {successes} succeeded, {failures} failed with 5xx",
     }
 
@@ -230,7 +234,7 @@ async def scenario_dependency_timeout(client: AsyncClient) -> dict:
         "scenario": "dependency_timeout",
         "success": has_503 or has_504,
         "status_codes": sorted(status_codes),
-        "otel_signals": ["span.timeout"] if has_503 or has_504 else [],
+        "expected_signals": ["span.timeout"] if has_503 or has_504 else [],
         "message": f"Dependency timeout: {status_codes.count(503)} 503s, {status_codes.count(504)} 504s",
     }
 
@@ -258,7 +262,7 @@ async def scenario_db_timeout(client: AsyncClient, delay: float = 5.0) -> dict:
             "scenario": "db_timeout",
             "success": False,
             "status_codes": [],
-            "otel_signals": [],
+            "expected_signals": [],
             "message": f"Live person-api unreachable: {type(exc).__name__}: {exc}",
         }
 
@@ -267,7 +271,7 @@ async def scenario_db_timeout(client: AsyncClient, delay: float = 5.0) -> dict:
             "scenario": "db_timeout",
             "success": True,
             "status_codes": [504],
-            "otel_signals": ["span.timeout_504"],
+            "expected_signals": ["span.timeout_504"],
             "message": f"db-delay {delay}s exceeded DB_QUERY_TIMEOUT: real 504 from the guard",
         }
 
@@ -275,7 +279,7 @@ async def scenario_db_timeout(client: AsyncClient, delay: float = 5.0) -> dict:
         "scenario": "db_timeout",
         "success": resp.status_code == 200,
         "status_codes": [resp.status_code],
-        "otel_signals": [],
+        "expected_signals": [],
         "message": (
             f"db-delay {delay}s within timeout: HTTP {resp.status_code}"
             if resp.status_code == 200

@@ -24,12 +24,37 @@ def mins2(value):
 
 
 @register.filter
-def mins4(value):
-    """Minutes with exactly 4 decimals (int/float from JSON is normalized)."""
+def secs1(value):
+    """Seconds with exactly 1 decimal (v2 ROI agent/tool/wait fields)."""
     try:
-        return f"{float(value):.4f}"
+        return f"{float(value):.1f}"
     except (TypeError, ValueError):
         return str(value)
+
+
+@register.filter
+def is_negative(value):
+    """True when the value is a negative number — the sign-aware rendering
+    hook for time-saved values (warning semantics, never success color).
+    Non-numeric or missing values are not negative."""
+    try:
+        return float(value) < 0
+    except (TypeError, ValueError):
+        return False
+
+
+@register.filter
+def is_number(value):
+    """True when the value is a real number — the ROI template's missing-key
+    guard (sentinel-ops-v9, m26). Django resolves a missing dict key to the
+    empty string (string_if_invalid), and '' passes ``is not None`` — this
+    filter is the guard that separates missing/null from a real value while
+    still rendering 0 as a number (0.0 is a measurement; '' is not). bool
+    is excluded: Python's bool subclasses int, and a JSON true is never a
+    measurement. Numeric STRINGS are not numbers here — the ROI wire carries
+    JSON numbers only (Sentinel's RoiReport dump), and treating "30" as a
+    value would re-open the blank-cell class the guard exists to close."""
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
 @register.filter

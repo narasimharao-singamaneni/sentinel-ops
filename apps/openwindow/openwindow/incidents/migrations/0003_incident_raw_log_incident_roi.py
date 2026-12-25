@@ -18,6 +18,6 @@ class Migration(migrations.Migration):
         migrations.AddField(
             model_name='incident',
             name='roi',
-            field=models.JSONField(blank=True, help_text="Per-incident ROI object: runbook_class, manual_estimate_minutes, tool_time_minutes, time_saved_minutes, breakdown (nullable)", null=True),
+            field=models.JSONField(blank=True, help_text="Per-incident ROI object (v2 RoiReport shape): manual_base_minutes, agent_seconds, tool_seconds, approval_wait_seconds, adjustment_factors (signature/service/confidence), time_saved_minutes (nullable)", null=True),
         ),
     ]

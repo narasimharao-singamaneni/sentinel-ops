@@ -1,0 +1,288 @@
+## MODIFIED Requirements
+
+### Requirement: Sentinel health endpoint
+Sentinel SHALL expose `GET /health` returning HTTP 200 when the service is ready. This endpoint is the readiness signal used by the live test harness. The response body SHALL report current state: `status`, `model` (the configured model id), `model_served` (whether the LLM endpoint currently serves that model), `graph` (`"ok"` when the compiled workflow is available), `mcp_mounted` (bool), `rag_chunks` (int), `rag_index_by_source` (per-source chunk counts — runbooks, chaos signatures, historical resolutions — so best-effort index degradation stays visible), `pending_approvals` (int), and `operations_unknown` (int — operations awaiting reconciliation; a non-zero value is a visible state, not a silent one).
+
+#### Scenario: Health reports readiness
+- **WHEN** the Sentinel service is up and accepting requests
+- **THEN** `GET /health` returns 200 with the full state body
+
+#### Scenario: Unreconciled operations are visible
+- **WHEN** operations exist in UNKNOWN status awaiting reconciliation
+- **THEN** `GET /health` reports a non-zero `operations_unknown`
+
+### Requirement: Error event structure
+Every reported error event SHALL contain: `service`, `method`, `path`, `status_code`, `timestamp`, `request_id`, `trace_id`, `span_id`, `error_detail`. All timestamps MUST be ISO-8601. The field set SHALL remain byte-compatible with the v2 `AnalyzeRequest` schema (all fields optional; the normalizer tolerates missing keys as v1 did). Sentinel's correlate stage SHALL derive the incident's endpoint from `path` and its error signature from the exception name in `error_detail`; when `trace_id` is absent or blank, a synthetic trace id SHALL be generated and its synthetic origin recorded.
+
+#### Scenario: Failure event carries real trace identity
+- **WHEN** a request fails with a 5xx status and is reported
+- **THEN** the event's `trace_id` equals the OTel trace id of that failed request, `request_id` equals the request's `X-Request-ID` response header, `timestamp` is ISO-8601, and the derived endpoint is the request path
+
+### Requirement: Sentinel analyze endpoint
+Sentinel SHALL expose `POST /api/v1/analyze` that is synchronous and accepts a structured JSON error event. Invalid JSON, an empty unparseable body, or otherwise invalid analyze input MUST return a 4xx status, never a 5xx (422 only for schema-invalid request bodies). When a structured event is missing `trace_id`, analyze MUST still succeed using a synthetic trace id, and the synthetic origin MUST be recorded. The request field set SHALL remain byte-compatible with the person-api error reporter's payload (`service`, `method`, `path`, `status_code`, `timestamp`, `request_id`, `trace_id`, `span_id`, `error_detail` — all optional, v1's tolerance for missing keys preserved); v1's raw-log-text acceptance is dropped (JSON-only — an acceptance narrowing with no production consumer, since the reporter always posts JSON). Analyze returns HTTP 200 with the flat `AnalyzeResponse` shape:
+
+```json
+{
+  "analysis_id": "string (= thread_id)",
+  "incident_id": "string | null",
+  "root_cause": "string",
+  "confidence": 0.0,
+  "reasoning": "string",
+  "citations": [],
+  "recommended_action": "string",
+  "dry_run": {},
+  "policy_mode": "AUTO | APPROVAL_REQUIRED | MANUAL_REVIEW",
+  "approval": {"required": true, "expires_at": "..."} ,
+  "execution": {},
+  "fallback": false,
+  "fallback_reason": "llm_unavailable | timeout | validation_failed | null",
+  "roi": {},
+  "degraded": false
+}
+```
+
+v1's envelope (`{incident_id, ingested, duplicate, rca: {...}, roi}`) is replaced: `incident_id` is kept as an additive correlation handle (null when the openwindow push failed); ingest state is observable out-of-band (openwindow incidents + the operations endpoint). `approval` is non-null only when `policy_mode` is `APPROVAL_REQUIRED`; `execution` is non-null only for `AUTO` (executed inline). On fallback, `root_cause` is the fallback marker, `confidence` is 0.0, and `fallback_reason` carries the reason. ROI follows the v2 shape (see Per-incident ROI time saved). The service MUST NOT return 5xx for bad input or LLM failure.
+
+#### Scenario: Error event returns complete RCA
+- **WHEN** a valid error event is POSTed to analyze with the LLM reachable
+- **THEN** the response is 200 with the full flat shape: non-empty `root_cause`, `confidence` in 0.0–1.0, `citations`, a `dry_run` payload, `policy_mode`, and `roi`
+
+#### Scenario: Raw log string is accepted
+- **WHEN** a plain-text log line is POSTed to analyze
+- **THEN** the response is a 4xx and the service does not return 5xx — v2 is JSON-only; v1's raw-log acceptance is deliberately dropped (the person-api error reporter always posts JSON, so no production consumer posts raw text)
+
+#### Scenario: Invalid input returns 4xx not 5xx
+- **WHEN** a request to analyze contains invalid JSON or an empty unparseable body
+- **THEN** the response status is a 4xx and the service does not return 5xx
+
+#### Scenario: Missing trace id uses a recorded synthetic id
+- **WHEN** a structured error event without `trace_id` is POSTed to analyze
+- **THEN** analyze succeeds (200) using a synthetic trace id and the synthetic origin is recorded
+
+#### Scenario: Policy fields accompany every response
+- **WHEN** analyze completes for any outcome
+- **THEN** the response carries `policy_mode`; `approval` is non-null only for `APPROVAL_REQUIRED`; `execution` is non-null only for `AUTO`
+
+#### Scenario: Duplicate suppression is reported
+- **WHEN** an error event identical (within the dedupe window) to a previously analyzed event is POSTed again
+- **THEN** the response is 200 and openwindow contains exactly one incident for that evidence (suppression happens at ingestion, out-of-band from the analyze response — the v2 envelope carries no `ingested`/`duplicate` flags)
+
+### Requirement: RCA response shape
+The RCA output SHALL use the following shapes. Citations SHALL be objects of the form `{"kind": "trace" | "chunk" | "log", "ref": "string", "quote": "string | null", "verified": bool}`, where `verified` is set by the citation validator, never by the LLM, and `quote` is required for `kind: "chunk"` citations. The `dry_run` payload SHALL use the shape `{"action": "string", "target": "string", "preview": {}, "reversible": bool, "approval_id": "string | null"}`. If the LLM proposes a non-whitelisted action: the action MUST be `manual_review`, the policy outcome MUST be MANUAL_REVIEW, and the unauthorized action MUST NOT be returned. If the LLM returns malformed or schema-invalid output after the single repair retry: the structured wrapper's failure path MUST engage — the system returns the fallback RCA (`fallback: true`, `confidence` 0.0, `fallback_reason` set) and returns HTTP 200 (never 5xx).
+
+#### Scenario: Fallback RCA degrades without failing
+- **WHEN** the LLM endpoint is unreachable at call time
+- **THEN** analyze returns 200 with `fallback: true`, `fallback_reason: "llm_unavailable"`, `confidence` 0.0, and `degraded: true`
+
+#### Scenario: Fallback RCA keeps the full citation shape
+- **WHEN** the LLM endpoint is unreachable at call time
+- **THEN** the RCA carries at least one citation of kind `trace` whose `ref` equals the incident's trace id (v1's fallback-citation guarantee, in the v2 citation shape)
+
+#### Scenario: Non-whitelisted action is replaced
+- **WHEN** the LLM output proposes an action outside the remediation whitelist (`flush_cache`, `reset_pool`)
+- **THEN** `recommended_action` is `manual_review`, the unauthorized action value appears nowhere in the response, and the policy outcome is MANUAL_REVIEW
+
+#### Scenario: Malformed LLM output degrades to fallback with 200
+- **WHEN** the LLM returns text containing no parseable JSON, or JSON failing the RCA schema, after the single repair retry
+- **THEN** analyze returns 200 with the fallback RCA, `fallback: true`, and a `fallback_reason`
+
+### Requirement: Grounded root cause analysis
+RCA SHALL be generated by the LLM using runbook knowledge retrieved for the error class, and runbook citations SHALL reference indexed chunk ids with quotes that the citation validator checks against the chunk body (see Runbook RAG and verified citations). Trace-id citations SHALL pass through unchanged. Recommended actions MUST be validated against the remediation whitelist before return.
+
+#### Scenario: Citation references the incident trace
+- **WHEN** an RCA is generated for an error event with trace id T
+- **THEN** at least one citation of kind `trace` has `ref` equal to T
+
+#### Scenario: Runbook citations are validated, not trusted
+- **WHEN** the LLM cites a chunk id that does not exist in the index, or quotes text absent from the chunk body
+- **THEN** that citation is dropped, confidence is halved (logged), and no response entry presents it as verified
+
+### Requirement: RCA ingestion push
+On RCA completion Sentinel SHALL push the incident to the openwindow ingest endpoint — the mounted Django route `POST /api/v1/incidents` (the unmounted ninja router duplicate is deleted by the deletion pass and is never targeted) — best-effort, at the end of the diagnose stage, before the policy decision. The pushed incident's `incident_id` correlation handle SHALL carry the openwindow incident id (the ingest response's `id`, stringified — v1's exact form); the endpoint's idempotency guard may answer `DUPLICATE_IGNORED` with the existing incident's id, which SHALL be handled identically. If the push fails, analyze SHALL still return 200 with the RCA, `incident_id` null, and the ROI write-back SHALL be `not_attempted` — there is no incident to write back to. The ROI's measured counters are graph-derived (see Per-incident ROI time saved); no ROI field is fabricated from tracker state or ingest-response timestamps.
+
+#### Scenario: Successful push propagates incident identity
+- **WHEN** analyze completes an RCA and openwindow accepts the incident
+- **THEN** the analyze response carries openwindow's incident id as `incident_id`, and the ROI write-back targets `POST /api/v1/incidents/{id}/roi` with the measured counters — no ROI field derives from the ingest response
+
+#### Scenario: Ingest failure degrades ROI but not the RCA
+- **WHEN** openwindow is unreachable during the push
+- **THEN** analyze returns 200 with the RCA, `incident_id: null`, the ROI write-back is `not_attempted`, and no measured-time values are fabricated
+
+### Requirement: Execute and executions endpoints
+**BREAKING:** Sentinel SHALL expose `POST /api/v1/execute` accepting `{"thread_id": "string", "approved": bool, "approved_by": "string", "note": "string | null"}` — replacing v1's `{incident_id, dry_run_payload}` (openwindow's approval queue — the sole decision surface, its items carry the `thread_id` — flips in the same commit; the v1 incident-keyed approve view is retired). Approval rows are the authorization authority and operation records the outcome authority. The endpoint is the **sole writer of approval decisions**: it claims the decision with a single conditional UPDATE (`PENDING → APPROVED/REJECTED WHERE thread_id matches AND expires_at is in the future`), and resumes the thread only when the claim landed. A claim that updates zero rows triggers a follow-up read: no row → `NOT_FOUND`; already-decided row → `ALREADY_DECIDED`; PENDING but past `expires_at` → the row is marked EXPIRED and the outcome is `EXPIRED` — in every miss the handler is never invoked and the graph is never resumed. A `SUCCEEDED` operation short-circuits with the recorded result; a live `EXECUTING` operation returns `IN_PROGRESS` rather than starting a second handler invocation. Valid requests MUST return HTTP 200 with the lifecycle outcome:
+
+```json
+{
+  "status": "EXECUTED | REJECTED | EXPIRED | ALREADY_DECIDED | NOT_FOUND | IN_PROGRESS",
+  "operation_id": "string | null",
+  "operation_status": "PENDING | EXECUTING | SUCCEEDED | FAILED | UNKNOWN | REJECTED | EXPIRED | ACKNOWLEDGED | null",
+  "execution": {},
+  "detail": "string"
+}
+```
+
+Sentinel SHALL expose `GET /api/v1/executions` whose v1 field set (`incident_id`, `status`, `timestamp`, `dry_run`) is FROZEN (certify contract) — additive fields only: `execution_id`, `thread_id`, `mode`, `model`, `trace_id`, `operation_id`, `attempt_no`, `request_id`, `action`, `target`, `duration_ms`. Rows are execution attempts (one per actual handler invocation; status values `STARTED`/`SUCCEEDED`/`FAILED`/`UNKNOWN`); decision-level outcomes (REJECTED/EXPIRED) live on the operation record and are served by the operations endpoint. The frozen contract is the field set, asserted in tests — not the values (`dry_run` is false in v2, which executes for real). v1's query params are kept; `status`, `since`, and `operation_id` optional filters are added.
+
+#### Scenario: Approval callback is acknowledged and recorded
+- **WHEN** openwindow calls execute with an approved thread_id
+- **THEN** the response is 200 with `status: "EXECUTED"`, the operation record is SUCCEEDED, and `GET /api/v1/executions` lists the attempt row with the frozen v1 field set present
+
+#### Scenario: Re-execute never double-runs
+- **WHEN** execute is called twice for the same thread (double-clicked approve)
+- **THEN** the second call returns `ALREADY_DECIDED` with the recorded result attached, and the attempt count for that operation is unchanged
+
+#### Scenario: Executions listing is deterministic
+- **WHEN** executions have been recorded and `GET /api/v1/executions` is called
+- **THEN** every row contains the v1 fields (`incident_id`, `status`, `timestamp`, `dry_run`) plus the additive v2 fields, and the listing is deterministic (ordered by timestamp) — v1's listing guarantee kept
+
+### Requirement: LLM configuration
+The LLM base URL, model, API key, and timeout SHALL be configurable via environment variables with the `SENTINEL_` prefix: `SENTINEL_QWEN_BASE_URL`, `SENTINEL_QWEN_MODEL`, `SENTINEL_QWEN_API_KEY`, `SENTINEL_LLM_TIMEOUT_SECONDS`. Defaults SHALL target the local OpenAI-compatible endpoint (`http://127.0.0.1:8000/v1`) with model `Qwen4-35B-A3B-oQ4e-mtp` — read from exactly one place (Sentinel's Settings; the model id string MUST NOT appear in any launch script, conftest, certify section, README command, or source file other than that default) — API key `1234` (the local omlx dummy key, never a real credential; real deployments source `SENTINEL_QWEN_API_KEY` from env) and a 30-second timeout. At startup Sentinel SHALL run a preflight check against the LLM's `/v1/models` and fail fast when the configured model is not served. All verification in this change uses the real LLM at that address only.
+
+#### Scenario: Environment overrides defaults
+- **WHEN** the service starts with `SENTINEL_QWEN_BASE_URL` and `SENTINEL_QWEN_API_KEY` set
+- **THEN** LLM calls use those values (verified by a successful call against the configured endpoint)
+
+#### Scenario: Unserved model fails preflight
+- **WHEN** the configured model is not in the LLM endpoint's served-models listing at startup
+- **THEN** startup preflight fails with a clear message naming the model and the available listing
+
+### Requirement: Per-incident ROI time saved
+On RCA completion the analyze response and the pushed incident SHALL include an `roi` object (computed at the finalize stage) containing at least: `{"manual_base_minutes": 0.0, "agent_seconds": 0.0, "tool_seconds": 0.0, "approval_wait_seconds": 0.0, "distinct_error_signatures": 0, "distinct_services": 0, "time_saved_minutes": 0.0, "adjustment_factors": {}, "writeback_status": "ok | failed | not_attempted"}`.
+
+`manual_base_minutes` comes from the cited runbook's frontmatter (`manual_triage_base_minutes`, the v1 mechanism kept), summed per cited doc capped at the top citation only (avoiding double-count). If the top cited runbook lacks the field, the base SHALL fall back to 180, MUST NOT raise, and the fallback SHALL be recorded. There MUST NOT be a single hardcoded universal manual baseline; bases come from runbook metadata.
+
+`agent_seconds` is the graph wall time. `approval_wait_seconds` is `decided_at − created_at` from the approval row — measurable only on the APPROVAL_REQUIRED path; AUTO executions report 0 (correct, not missing). `distinct_error_signatures` and `distinct_services` SHALL be computed by the correlate node from the actual correlation window (v1 hardcoded both to 1, so its adjustment terms could never fire); the time-saved adjustment formula keeps v1's shape but receives these real values.
+
+The ROI write-back to openwindow (`POST /api/v1/incidents/{id}/roi`) MUST check the response status: one retry on 5xx/transport failure, then a structured log line and `writeback_status: "failed"`. ROI is never a reason to 5xx.
+
+#### Scenario: Time saved is fully auditable
+- **WHEN** an incident is generated with top-cited runbook base R, N distinct error signatures, M distinct services, and confidence C
+- **THEN** the roi carries R as `manual_base_minutes`, the real N and M, `approval_wait_seconds` from the approval row (0 for AUTO), measured `agent_seconds` and `tool_seconds`, and `time_saved_minutes` from the v1-shape adjustment formula
+
+#### Scenario: Correlation counters are real
+- **WHEN** an error event correlates with a window carrying 3 distinct error signatures across 2 services
+- **THEN** the roi reports `distinct_error_signatures: 3` and `distinct_services: 2` — not hardcoded 1s
+
+#### Scenario: Different error classes estimate differently
+- **WHEN** two incidents with different top-cited runbooks (e.g. a pool-exhaustion base of 45 vs the 180 fallback base) are analyzed with identical signal counts and confidence
+- **THEN** their `manual_base_minutes` values differ according to their runbooks' declared bases
+
+#### Scenario: Missing runbook metadata falls back safely
+- **WHEN** the top cited runbook has no `manual_triage_base_minutes` frontmatter
+- **THEN** the base used is 180, no error is raised, and the fallback is recorded
+
+#### Scenario: Write-back failure is visible, not silent
+- **WHEN** the openwindow ROI write-back fails on the initial attempt and the one retry
+- **THEN** `writeback_status` is `"failed"`, a structured log line is emitted, and the analyze response is still 200
+
+#### Scenario: Failed ingestion nulls measured fields
+- **WHEN** the openwindow ROI write-back fails or is never attempted (ingest failed — no incident to key on)
+- **THEN** the roi's measured fields (`agent_seconds`, `tool_seconds`, `manual_base_minutes`) remain present — v1's null-the-numbers behavior is dropped; the failure is carried by `writeback_status` (`"failed"` / `"not_attempted"`), never by nulling measured values
+
+## ADDED Requirements
+
+### Requirement: Policy gate
+Sentinel SHALL evaluate a deterministic policy — a pure function of (action risk class, RCA confidence, whitelist membership) with no I/O, no LLM, and no randomness — deciding `AUTO`, `APPROVAL_REQUIRED`, or `MANUAL_REVIEW`, first match wins:
+
+| Condition | Outcome |
+|---|---|
+| action not in whitelist (`flush_cache`, `reset_pool`) | `MANUAL_REVIEW` |
+| action is `reset_pool` (risk HIGH — affects shared pool state) | `APPROVAL_REQUIRED` |
+| RCA fallback engaged (`fallback: true`) | `MANUAL_REVIEW` |
+| all runbook citations failed validation | `MANUAL_REVIEW` |
+| confidence below `SENTINEL_CONFIDENCE_AUTO_THRESHOLD` (default 0.6), post-halving | `APPROVAL_REQUIRED` |
+| whitelisted low-risk action, confidence ≥ threshold, and ≥1 verified runbook citation | `AUTO` |
+| otherwise — any state the rows above do not match | `MANUAL_REVIEW` (fail-safe default) |
+
+The AUTO row SHALL require at least one verified runbook citation: a degenerate RCA with zero citations MUST NEVER auto-execute. The two MANUAL_REVIEW override rows SHALL be evaluated before the confidence-threshold row (a fallback RCA reports confidence 0.0; an all-citations-failed RCA has its confidence halved — the overrides must not be swallowed by the threshold row). Runbook frontmatter `risk_class` is a hint surfaced to the approver, never a routing input. For APPROVAL_REQUIRED outcomes the gate SHALL write the approval row insert-if-absent (keyed by `thread_id`, `ON CONFLICT DO NOTHING` — never `DO UPDATE`) with `expires_at`; AUTO outcomes SHALL synthesize an approval row (`status=AUTO_APPROVED, approved_by="policy"`) so the execution tool's server-side check has a uniform thing to validate. One lifecycle, one table, every execution authorized by a row.
+
+#### Scenario: High-confidence whitelisted action auto-executes
+- **WHEN** a whitelisted low-risk action has confidence ≥ threshold and ≥1 verified runbook citation
+- **THEN** the policy outcome is AUTO, the action executes inline, and an AUTO_APPROVED approval row exists
+
+#### Scenario: Zero citations never auto-execute
+- **WHEN** an RCA reports confidence 0.9 with an empty citation list
+- **THEN** the policy outcome is MANUAL_REVIEW via the fail-safe default row
+
+#### Scenario: Gate re-execution is idempotent
+- **WHEN** the policy gate's pre-interrupt behavior runs twice with identical state (LangGraph resume semantics)
+- **THEN** the approval row count is unchanged, the operation row count is unchanged, and the payload is identical
+
+### Requirement: Durable approvals and HITL resume
+Pending approvals SHALL survive process restarts: the workflow SHALL pause via `interrupt()` at the policy gate with checkpoints persisted by a SQLite saver (`AsyncSqliteSaver` on the state file, WAL mode), and resume via an approved `Command` against the same thread. Approval rows SHALL follow the lifecycle PENDING → APPROVED / REJECTED / EXPIRED / ACKNOWLEDGED (plus AUTO_APPROVED), with `expires_at` from `SENTINEL_APPROVAL_TTL_MINUTES` (default 30). The decision is claimed by `POST /api/v1/execute` alone — a single conditional UPDATE (`PENDING → APPROVED/REJECTED WHERE thread_id matches AND expires_at is in the future`), so the TTL is enforced by the claim itself — and the gate NEVER writes the decision: on resume it SHALL verify the claimed row against the database, never against in-memory state. A row claimed APPROVED proceeds to execution; claimed REJECTED yields REJECTED; a resume with no claimed decision (stale or forged `Command`) yields the defensive EXPIRED outcome — the operation is expired through a guarded transition and no handler invocation occurs. A fourth terminal state, `ACKNOWLEDGED` (manual handling — the operator resolved the incident outside Sentinel or judged it not worth executing), SHALL be claimable only by `POST /api/v1/approvals/{thread_id}/acknowledge` with `{acknowledged_by, note}` — the same guarded conditional-UPDATE pattern, outcomes `ACKNOWLEDGED` / `NOT_FOUND` / `ALREADY_DECIDED` / `EXPIRED` all HTTP 200 (422 only for malformed bodies), 404/409 never used. Acknowledge NEVER resumes the graph (the parked thread stays in the checkpointer until its TTL sweep finds the row already terminal), NEVER touches the incident, and NEVER executes: the execute endpoint remains the sole writer of approve/reject claims, and acknowledge is a separate narrower writer that can only move a row to its third terminal state. The execution tool SHALL re-validate the approval row server-side (status APPROVED, not expired, action matches the approved dry run) before executing — the graph's in-memory state is never trusted alone. Startup retention prunes checkpoint threads older than `SENTINEL_THREAD_RETENTION_DAYS` (default 7) only when their approval row is settled — a PENDING thread's checkpoint is never pruned.
+
+#### Scenario: Approval survives restart
+- **WHEN** an incident lands in APPROVAL_REQUIRED, the service process exits, a new process opens the same state file, and the operator approves
+- **THEN** the thread resumes and the execution record exists with `mode: "approved"`
+
+#### Scenario: Retention prune never kills a pending approval
+- **WHEN** the startup retention prune runs while an approval row is PENDING (even past `SENTINEL_THREAD_RETENTION_DAYS`)
+- **THEN** that thread's checkpoint survives the prune and can still resume
+
+#### Scenario: Expired approval cannot execute
+- **WHEN** a resume arrives for an approval row past its `expires_at`
+- **THEN** the outcome is EXPIRED and no handler invocation occurs
+
+#### Scenario: Forged resume is rejected server-side
+- **WHEN** an execute arrives whose approval row is missing, expired, or action-mismatched, despite a valid-looking graph state
+- **THEN** the call fails server-side and no handler invocation occurs
+
+#### Scenario: Acknowledge settles a row without resuming
+- **WHEN** acknowledge is posted for a PENDING, unexpired approval
+- **THEN** the outcome is 200 `ACKNOWLEDGED` with the decider and timestamp recorded on the row, the graph is never resumed, the incident status is unchanged, and a later execute for the same thread returns `ALREADY_DECIDED`
+
+### Requirement: Durable operation records
+Each approved action SHALL have a durable Operation Record (`operation_id` — the stable identity across retries and restarts) separate from the record of each attempt (`execution_attempts` — one row per actual handler invocation). The operation SHALL be written write-ahead as EXECUTING before the handler runs; a handler timeout SHALL settle the operation as UNKNOWN with no automatic retry, for later reconciliation; reconciliation SHALL decide applied / not-applied before any retry, and a retry runs as a new attempt under the SAME `operation_id`. Every mutating action SHALL declare a `reconcile(operation)` handler on its registry entry that proves or disproves the outcome against the authoritative target's own state — in v2 **both** whitelisted actions declare one (`flush_cache` against person-api's cache telemetry, `reset_pool` against its pool telemetry, the `/api/v1/telemetry/{cache,pool}` endpoints); a handler whose counters cannot distinguish outcomes SHALL return unknown rather than invent proof, and an action with no declared handler leaves every timeout permanently MANUAL_REVIEW (the registry contract keeps that case defined for future actions). Re-invoking execute on a SUCCEEDED operation SHALL short-circuit with the recorded result (attempt count unchanged). `thread_id`, `trace_id`, and `request_id` are attributes of attempts, not of identity. Sentinel SHALL expose `GET /api/v1/operations` (read-only; `status` filter, e.g. `?status=UNKNOWN`) and `GET /api/v1/operations/{operation_id}` (operation + full attempt list + last reconciliation result). Retention: startup prune per `SENTINEL_EXECUTION_RETENTION_DAYS` (default 30).
+
+#### Scenario: Crash mid-side-effect leaves a reconcilable UNKNOWN
+- **WHEN** the handler dies after the write-ahead EXECUTING write but before settling
+- **THEN** the operation is UNKNOWN with its attempt row intact, visible via `GET /api/v1/operations?status=UNKNOWN`, and the startup sweep marks it
+
+#### Scenario: Timeout reconciles before retry
+- **WHEN** a handler exceeds `SENTINEL_TOOL_TIMEOUT_SECONDS` (default 10)
+- **THEN** the attempt and operation settle UNKNOWN with no automatic retry; a later reconciliation proving non-application permits a retry as attempt 2 under the same operation_id
+
+#### Scenario: Reconcile proves applied — no second run
+- **WHEN** reconciliation determines that the UNKNOWN operation actually applied
+- **THEN** the operation settles SUCCEEDED with no second attempt
+
+### Requirement: Runbook RAG and verified citations
+The runbook corpus SHALL be indexed for lexical retrieval (FTS5) with stable chunk ids (`sha256(doc_id + section + body)[:16]` — identical content yields identical ids across rebuilds). Every RCA runbook citation SHALL be validated: the chunk id exists in the index AND the quoted span appears in the chunk body. Hallucinated or drifted citations SHALL be dropped and confidence halved (logged); an RCA whose only runbook citations fail validation SHALL be downgraded to MANUAL_REVIEW (via the policy gate). Trace-id citations pass through unchanged. Retrieval queries SHALL be sanitized against FTS5-hostile signatures (hostile input crashes the matcher). The corpus SHALL satisfy a coverage precondition: every runbook's chunk set contains its canonical `error_signature` token(s) or ≥3 `symptom_keywords` — enforced as a corpus lint in the test suite (FTS5 whole-token matching makes a recall miss quiet and invisible otherwise). Sentinel SHALL expose `POST /api/v1/rag/reindex` (operator trigger; rebuilds the corpus from all sources, best-effort per source, returns `{docs, chunks, sources_failed}`), available also as a CLI command.
+
+#### Scenario: Chunk ids are stable across rebuilds
+- **WHEN** the corpus is reindexed with unchanged content
+- **THEN** every chunk id is identical to the previous build
+
+#### Scenario: Hallucinated citation is dropped and confidence halved
+- **WHEN** the LLM cites a chunk id absent from the index, or a quote not present in the chunk body
+- **THEN** the citation is dropped, confidence is halved, and the response contains no verified entry for it
+
+#### Scenario: Corpus signature lint guards coverage
+- **WHEN** the corpus lint runs
+- **THEN** every runbook passes (canonical signature tokens or ≥3 symptom keywords present in its chunk set), and a failing runbook fails the suite
+
+### Requirement: MCP tool surface
+Sentinel SHALL expose its capabilities as MCP tools mounted at `/mcp` (streamable HTTP, localhost-only — non-localhost Host headers rejected with 421) and SHALL invoke them in-process through the SDK's client as the single invocation path (no second code path to the handlers). The tool set: `get_trace_context(trace_id)`, `get_service_telemetry(service)`, `query_runbook(query, k)`, `list_recent_incidents(window_seconds)`, `build_dry_run(action, target)`, `execute_remediation(action, target, approval_id)`. Every tool's return annotation SHALL be a Pydantic model — never a bare `dict` (a bare annotation yields `structured_content=None` even on success). Tool errors SHALL surface as `is_error=True` results with a readable message and `structured_content=None`; callers SHALL inspect `is_error` first, route to a lifecycle outcome, and never raise through the graph. `execute_remediation` SHALL re-validate the approval row server-side, own the operation record (write-ahead EXECUTING, timeout → UNKNOWN, idempotency short-circuit), and reject non-whitelisted actions with a ToolError. There SHALL be no separate audit-write tool — `record_execution` does not exist (attempts are written inside the execution tool's operation transaction; a second writer to the same records is rejected by design).
+
+#### Scenario: Read tool works over the real protocol
+- **WHEN** a tool is called through the in-process MCP client — and one read tool additionally over the HTTP mount (real uvicorn on an ephemeral localhost port)
+- **THEN** the call returns schema-validated structured content matching the Pydantic return model
+
+#### Scenario: Non-whitelisted action is rejected server-side
+- **WHEN** `execute_remediation` is called with an action outside the whitelist
+- **THEN** the result is `is_error=True` with the ToolError message, and no operation record is created
+
+#### Scenario: Tool error routes to a lifecycle outcome
+- **WHEN** a tool raises ToolError mid-execute (live EXECUTING conflict or any server-side rejection)
+- **THEN** the node returns a lifecycle outcome, the graph completes, and the endpoint answers 200 — never a crash from validating `structured_content` off an error result
+
+### Requirement: Structured LLM wrapper
+Every LLM call SHALL go through a single wrapper mediating the protocol: `response_format: {"type": "json_schema", "strict": true}` against the local endpoint, Pydantic validation of the parsed content as a second layer, and exactly one repair retry. Any failure at any layer SHALL raise the wrapper's single exception (`LLMUnavailable`, reason `llm_unavailable` | `timeout` | `validation_failed`), which every node maps to its documented fallback. The wrapper SHALL be the only code that touches the LLM HTTP response, making never-5xx structural: malformed choices, unparseable content, and schema-invalid output are caught at the wrapper boundary, never as unhandled exceptions in nodes. Decoding SHALL use `temperature=0` (greedy) so RCA text is byte-stable for openwindow's dedupe window.
+
+#### Scenario: Every exception class produces a 200 fallback
+- **WHEN** the LLM is configured to raise each exception class the wrapper catches (including the empty-choices case that broke v1)
+- **THEN** each produces an HTTP 200 fallback response with the matching `fallback_reason`, never a 5xx
+
+#### Scenario: One repair retry, then fallback
+- **WHEN** the first LLM response fails schema validation
+- **THEN** exactly one repair retry is attempted, and a second failure raises LLMUnavailable with reason `validation_failed`

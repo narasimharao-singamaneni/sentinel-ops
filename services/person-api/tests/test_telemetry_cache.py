@@ -1,4 +1,9 @@
+import asyncio
+import uuid
+
 from httpx import AsyncClient
+
+from app import cache
 
 
 class TestCacheTelemetry:
@@ -32,3 +37,38 @@ class TestCacheTelemetry:
         after = (await client.get("/api/v1/telemetry/cache")).json()
         assert after["hits"] == before["hits"]
         assert after["misses"] == before["misses"]
+
+
+class TestTrackedKeyExpiry:
+    """D7 (sentinel-ops-v10): `entries` must not overcount TTL-expired keys.
+
+    The old bare-key set kept every key forever — expired entries left the
+    aiocache store while `entries` still counted them (verified defect:
+    overcounting + unbounded growth). set_worker now records a monotonic
+    expiry per key and cache_stats prunes elapsed keys at every stats read.
+    """
+
+    async def test_expired_entry_drops_from_entries_and_bookkeeping(self):
+        key = f"expiry-probe:{uuid.uuid4().hex}"
+        before = cache.cache_stats()["entries"]
+
+        await cache.set_worker(key, {"name": "probe"}, ttl=1)
+        assert cache.cache_stats()["entries"] == before + 1
+
+        await asyncio.sleep(1.1)  # the entry's TTL has elapsed
+
+        # Pruned at the stats read: the count drops by one, back to baseline.
+        assert cache.cache_stats()["entries"] == before
+        # The backing bookkeeping no longer holds the key.
+        assert key not in cache._tracked
+
+    async def test_invalidation_still_drops_the_key_immediately(self):
+        key = f"expiry-probe:{uuid.uuid4().hex}"
+        before = cache.cache_stats()["entries"]
+
+        await cache.set_worker(key, {"name": "probe"}, ttl=60)
+        assert cache.cache_stats()["entries"] == before + 1
+
+        await cache.invalidate_worker(key)
+        assert cache.cache_stats()["entries"] == before
+        assert key not in cache._tracked

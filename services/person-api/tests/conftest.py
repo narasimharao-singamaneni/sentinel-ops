@@ -8,6 +8,10 @@ from unittest.mock import patch
 os.environ["MAX_CONCURRENT"] = "10"
 os.environ["OTEL_TEST_MODE"] = "1"
 os.environ["DATABASE_URL"] = "sqlite+aiosqlite:///./test_db.sqlite"
+# v4 D1 — the fail-closed default must be deterministic even if the host
+# shell exported the token (the launcher does for live stacks): the auth
+# tests flip it explicitly via monkeypatch.
+os.environ.pop("SENTINEL_CONTROL_TOKEN", None)
 
 import pytest
 from httpx import ASGITransport, AsyncClient
@@ -20,6 +24,13 @@ from app.database import get_session
 from app.main import app
 from app.otel import configure_tracer, get_test_exporter
 from app.models import Base, Worker
+
+# v4 D1 — the shared control-plane secret for the test suite. The mutator
+# (POST /api/v1/remediation/{action}) is gated; ``control_client`` is the
+# authorized caller surface (token configured + Bearer header riding every
+# request). The plain ``client`` fixture presents nothing — the 401/503
+# matrix and the read-open checks use it.
+CONTROL_TOKEN = "test-control-token"
 
 # Ensure tracer is configured with in-memory exporter for tests
 configure_tracer()
@@ -118,6 +129,18 @@ async def client() -> AsyncGenerator[AsyncClient, None]:
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as ac:
         yield ac
+
+
+@pytest.fixture
+async def control_client(
+    client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> AsyncClient:
+    """The ``client`` with SENTINEL_CONTROL_TOKEN configured and the Bearer
+    header riding every request — the v4-authorized caller. monkeypatch
+    reverts the token after the test, so the fail-closed default returns."""
+    monkeypatch.setattr(settings, "SENTINEL_CONTROL_TOKEN", CONTROL_TOKEN)
+    client.headers["Authorization"] = f"Bearer {CONTROL_TOKEN}"
+    return client
 
 
 async def create_test_worker(

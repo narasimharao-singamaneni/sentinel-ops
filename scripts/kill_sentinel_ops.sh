@@ -41,10 +41,10 @@ if port_in_use 8002; then
   pkill -f "uvicorn app\.main:app .*--port 8002" 2>/dev/null || true
 fi
 if port_in_use 8001; then
-  pkill -f "uvicorn app\.service:app .*--port 8001" 2>/dev/null || true
+  pkill -f "uvicorn aiops_sentinel\.api:app .*--port 8001" 2>/dev/null || true
 fi
 if port_in_use 8003; then
-  pkill -f "manage\.py runserver 8003" 2>/dev/null || true
+  pkill -f "manage\.py runserver .*8003" 2>/dev/null || true
 fi
 
 sleep 1

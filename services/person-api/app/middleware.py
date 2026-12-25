@@ -44,8 +44,13 @@ class ConcurrencyLimiterMiddleware:
             await self.app(scope, receive, send)
             return
 
+        # Capture the semaphore ONCE per request: reset_pool swaps the module
+        # global mid-request, and a release that re-read the global would
+        # release the NEW semaphore (inflating it past MAX_CONCURRENT and
+        # skewing telemetry). Acquire/release must name the same object.
+        semaphore = _semaphore
         try:
-            await asyncio.wait_for(_semaphore.acquire(), timeout=settings.SEMAPHORE_TIMEOUT)
+            await asyncio.wait_for(semaphore.acquire(), timeout=settings.SEMAPHORE_TIMEOUT)
         except asyncio.TimeoutError:
             response = JSONResponse(
                 status_code=503,
@@ -57,10 +62,23 @@ class ConcurrencyLimiterMiddleware:
         try:
             await self.app(scope, receive, send)
         finally:
-            _semaphore.release()
+            semaphore.release()
 
 
 def reset_semaphore() -> None:
     """Reset the semaphore to its initial state. For test isolation."""
     global _semaphore
     _semaphore = asyncio.Semaphore(settings.MAX_CONCURRENT)
+
+
+def concurrency_in_use() -> int:
+    """Slots currently held by in-flight requests.
+
+    The semaphore starts at MAX_CONCURRENT and decrements per acquire, so
+    in-use is the deficit. The accessor OWNS the computation and the
+    private reach (D12 — no cross-module private access): callers never
+    touch ``_semaphore`` themselves. It reads the module global at CALL
+    time — ``reset_semaphore`` swaps it, and the next read sees the new
+    object (test isolation holds).
+    """
+    return max(0, settings.MAX_CONCURRENT - _semaphore._value)

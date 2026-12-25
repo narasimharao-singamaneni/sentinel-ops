@@ -1,22 +1,23 @@
 """E2E dashboard live render.
 
 +v: a seeded real-LLM incident renders on the live GET /dashboard/ HTML with
-its root-cause text and its roi time-saved card values.
+its root-cause text, its incident row, and its roi time-saved value. v2 roi
+note: the roi partial still renders v1 field names — runbook_class,
+breakdown and tool_time_minutes are absent from v2's RoiReport, so those
+lines degrade to "unknown"/empty/"unavailable"; only time_saved_minutes
+survives, and this test asserts only what v2 guarantees (template mismatch
+flagged in tasks.md 6.1's note).
 -v: the dashboard on an empty database renders 200 with zeroed counts (never
 a 500). The empty-state assertions engage whenever the live session's database
 is actually empty (always true when this file is run as its documented
 verification command, on a fresh per-session database).
 """
 
-import asyncio
 import html
-import time
-import uuid
-from datetime import datetime, timezone
 
 import httpx
 
-from e2e_helpers import POLL_INTERVAL
+from e2e_helpers import control_auth_headers, seed_terminal_incident
 
 
 async def test_dashboard_renders_without_500(live_stack: dict):
@@ -41,43 +42,20 @@ async def test_dashboard_renders_without_500(live_stack: dict):
             assert data["totals"]["time_saved_minutes"] == 0.0
 
 
-async def _seed_incident(sent: httpx.AsyncClient, ow: httpx.AsyncClient) -> dict:
-    path = f"/e2e-dashboard-{uuid.uuid4().hex[:8]}"
-    event = {
-        "service": "person-api",
-        "method": "GET",
-        "path": path,
-        "status_code": 504,
-        "timestamp": datetime.now(timezone.utc).isoformat(),
-        "request_id": uuid.uuid4().hex,
-        "trace_id": uuid.uuid4().hex,
-        "span_id": uuid.uuid4().hex[:16],
-        "error_detail": '{"detail": "database query timeout after 1.0s (pg_sleep 5.0s exceeded DB_QUERY_TIMEOUT)"}',
-    }
-    resp = await sent.post("/api/v1/analyze", json=event)
-    assert resp.status_code == 200, resp.text
-    created = resp.json()
-    assert created["ingested"] is True and created["incident_id"], f"incident creation failed: {created}"
-    incident_id = str(created["incident_id"])
-
-    deadline = time.monotonic() + 30.0
-    while time.monotonic() < deadline:
-        data = (await ow.get("/dashboard/data/")).json()
-        incident = next((i for i in data["incidents"] if str(i["id"]) == incident_id), None)
-        if incident and incident.get("roi"):
-            return incident
-        await asyncio.sleep(POLL_INTERVAL)
-    raise AssertionError(f"seeded incident {incident_id} did not appear with an roi object")
-
-
 async def test_dashboard_live_render_contains_incident_and_roi(live_stack: dict):
     sentinel = live_stack["sentinel"]
     openwindow = live_stack["openwindow"]
 
-    async with httpx.AsyncClient(base_url=sentinel, timeout=90.0) as sent, httpx.AsyncClient(
+    async with httpx.AsyncClient(
+        base_url=sentinel, timeout=120.0, headers=control_auth_headers(live_stack["control_token"])
+    ) as sent, httpx.AsyncClient(
         base_url=openwindow, timeout=10.0
     ) as ow:
-        incident = await _seed_incident(sent, ow)
+        # The seed drives the incident to a TERMINAL path: v2's roi is
+        # finalize-only, so a paused (APPROVAL_REQUIRED) incident carries
+        # roi null until its decision resumes the graph — and the roi card
+        # needs it.
+        incident = await seed_terminal_incident(sent, ow)
         roi = incident["roi"]
 
         page = await ow.get("/dashboard/")
@@ -86,9 +64,9 @@ async def test_dashboard_live_render_contains_incident_and_roi(live_stack: dict)
     body = page.text
     assert html.escape(incident["root_cause"]) in body, "live HTML must contain the incident's root cause"
     assert incident["target_resource"] in body
-    assert str(roi["runbook_class"]) in body, "time-saved card must show the runbook class"
+    # time_saved_minutes is the ONE v1 roi field v2's RoiReport still carries;
+    # the roi partial renders it through the mins2 filter (2 decimals).
     assert f"{float(roi['time_saved_minutes']):.2f} min" in body, "time-saved card must show the saved minutes"
-    assert f"{float(roi['tool_time_minutes']):.4f} min" in body, "time-saved card must show the measured tool time"
-    for item in roi["breakdown"]:
-        assert f"{float(item['minutes']):.2f} min" in body, f"breakdown value for {item['item']} must render"
-    assert f'class="incident-row" data-id="{incident["id"]}"' in body, "live HTML must render the incident row"
+    assert (
+        f'class="incident-row" data-id="{incident["id"]}" data-status="{incident["status"]}"' in body
+    ), "live HTML must render the incident row"

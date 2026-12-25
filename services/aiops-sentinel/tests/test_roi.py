@@ -1,128 +1,168 @@
-"""Tests for the exact, auditable ROI model (app/roi.py)."""
+"""sentinel-ops-v3 D1/D2 — ROI honesty, direct unit tests.
+
+v3 changed the MATH, not the shape (roi.py's module docstring): the
+measurement basis is ``received_at`` (the server clock stamped at analyze
+entry), never the event's own ``timestamp`` — a backfilled event carrying a
+stale or future stamp reports honest processing time, not the stamp delta —
+and the confidence credit scales WITH confidence (``60 x conf``), replacing
+v1's ``60 x (1 - conf)`` which paid a failed RCA for its failure.
+
+v2's honesty mechanism survives: ``approval_wait_seconds`` (the approval
+row's decided-at minus created-at) is still subtracted from agent time —
+human park time is attributed separately.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from app.roi import (
-    FALLBACK_BASE_MINUTES,
-    MAX_ESTIMATE_MINUTES,
-    MIN_ESTIMATE_MINUTES,
-    compute_manual_estimate,
-    compute_roi,
+from aiops_sentinel.graph.state import (
+    Correlation,
+    GraphState,
+    PolicyDecision,
+    RCAResult,
 )
+from aiops_sentinel.roi import FALLBACK_BASE_MINUTES, compute_roi
+from aiops_sentinel.store.approvals import insert_approval_if_absent
+
+from test_graph import make_incident
+
+THREAD = "incident-" + "f" * 16 + "-" + "a1b2c3d4"
 
 
-class TestManualEstimateFormula:
-    def test_exact_formula_single_signature_single_service(self):
-        estimate, breakdown = compute_manual_estimate(
-            runbook_class="db_latency.md",
-            base_minutes=90,
-            distinct_error_signatures=1,
-            distinct_services=1,
-            confidence=0.85,
-        )
-        # 90 + 0 + 0 + 60*(1-0.85) = 99
-        assert estimate == 99.0
-        items = {b["item"]: b for b in breakdown}
-        assert items["runbook_base"]["minutes"] == 90
-        assert items["extra_error_signatures"]["count"] == 1
-        assert items["extra_error_signatures"]["minutes"] == 0
-        assert items["cross_service_correlation"]["count"] == 1
-        assert items["cross_service_correlation"]["minutes"] == 0
-        assert items["verification_factor"]["minutes"] == pytest.approx(9.0)
-
-    def test_signature_adjustment_uses_count(self):
-        estimate, _ = compute_manual_estimate(
-            "db_latency.md", 90, distinct_error_signatures=3, distinct_services=1, confidence=1.0,
-        )
-        # 90 + 15*(3-1) + 0 + 0 = 120
-        assert estimate == 120.0
-
-    def test_service_adjustment(self):
-        estimate, _ = compute_manual_estimate(
-            "db_latency.md", 90, distinct_error_signatures=1, distinct_services=4, confidence=1.0,
-        )
-        # 90 + 0 + 20*(4-1) + 0 = 150
-        assert estimate == 150.0
-
-    def test_different_classes_estimate_differently(self):
-        pool, _ = compute_manual_estimate("pool_exhaustion.md", 45, 1, 1, 0.8)
-        fallback, _ = compute_manual_estimate("default_fallback.md", 180, 1, 1, 0.8)
-        assert fallback > pool
-        assert fallback - pool == 135
-
-    def test_clamped_to_bounds(self):
-        low, _ = compute_manual_estimate("x.md", 0, 1, 1, 1.0)
-        assert low == MIN_ESTIMATE_MINUTES
-        high, _ = compute_manual_estimate("x.md", FALLBACK_BASE_MINUTES, 20, 20, 0.0)
-        assert high == MAX_ESTIMATE_MINUTES
+def _ts(moment: datetime) -> str:
+    """The store's TEXT timestamp format (one format, one parser)."""
+    return moment.strftime("%Y-%m-%dT%H:%M:%S.") + f"{moment.microsecond // 1000:03d}Z"
 
 
-class TestMissingMetadataFallback:
-    def test_missing_base_uses_180_and_records_in_breakdown(self):
-        estimate, breakdown = compute_manual_estimate(
-            "mystery.md", None, 1, 1, 1.0,
-        )
-        assert estimate == 180.0
-        base_item = next(b for b in breakdown if b["item"] == "runbook_base")
-        assert base_item["minutes"] == 180
-        assert "no manual_triage_base_minutes" in base_item["label"]
+def _state(
+    *,
+    received_at: datetime | None = None,
+    confidence: float = 0.9,
+    event_timestamp: datetime | None = None,
+    policy: PolicyDecision | None = None,
+    thread_id: str = THREAD,
+) -> GraphState:
+    """A finalize-shaped state: rca + correlation always present (the graph
+    topology guarantees them by the time finalize runs). No citations ->
+    the fallback manual base (180)."""
+    return GraphState(
+        thread_id=thread_id,
+        incident=make_incident(
+            timestamp=(event_timestamp or datetime.now(timezone.utc)).isoformat()
+        ),
+        correlation=Correlation(
+            window_events=1, distinct_error_signatures=1, distinct_services=1
+        ),
+        rca=RCAResult(
+            root_cause="cache exhaustion",
+            confidence=confidence,
+            evidence_citations=[],
+            dry_run_action="flush_cache",
+            reasoning="cache counters show exhaustion",
+        ),
+        policy=policy,
+        received_at=received_at or datetime.now(timezone.utc),
+    )
 
 
-class TestRoiObject:
-    def test_full_shape_with_measured_tool_time(self):
-        roi = compute_roi(
-            runbook_class="db_latency.md",
-            base_minutes=90,
-            confidence=0.85,
-            error_timestamp="2026-08-14T10:00:00Z",
-            created_at="2026-08-14T10:05:00Z",
-        )
-        assert set(("runbook_class", "manual_estimate_minutes", "tool_time_minutes", "time_saved_minutes", "breakdown")) <= set(roi)
-        assert roi["runbook_class"] == "db_latency.md"
-        assert roi["manual_estimate_minutes"] == 99.0
-        assert roi["tool_time_minutes"] == pytest.approx(5.0)
-        assert roi["time_saved_minutes"] == pytest.approx(94.0)
-        for item in roi["breakdown"]:
-            assert "item" in item and "label" in item and "minutes" in item
+# ---------------------------------------------------------------------------
+# D1 — the basis is received_at, never the event timestamp
+# ---------------------------------------------------------------------------
 
-    def test_failed_ingestion_nulls_measured_fields(self):
-        roi = compute_roi(
-            runbook_class="db_latency.md",
-            base_minutes=90,
-            confidence=0.85,
-            error_timestamp="2026-08-14T10:00:00Z",
-            created_at=None,
-        )
-        assert roi["tool_time_minutes"] is None
-        assert roi["time_saved_minutes"] is None
-        assert roi["manual_estimate_minutes"] == 99.0
-        assert roi["breakdown"]
 
-    def test_null_created_at_with_no_timestamps(self):
-        roi = compute_roi(runbook_class="default_fallback.md", base_minutes=None, confidence=0.5)
-        assert roi["tool_time_minutes"] is None
-        assert roi["time_saved_minutes"] is None
+async def test_roi_agent_seconds_basis_is_received_at_fresh_stamp(db) -> None:
+    """Fresh stamp: agent_seconds is the processing time, NOT the event's
+    stamp delta — the event here is a week old, and the v2 basis (the event
+    timestamp) would have booked ~604,800s of 'agent time'."""
+    state = _state(event_timestamp=datetime.now(timezone.utc) - timedelta(days=7))
+    roi = await compute_roi(db, state)
+    assert roi.agent_seconds < 60.0  # honest processing time, seconds
+    assert roi.time_saved_minutes > 0  # estimate minus seconds of agent time
 
-    def test_synthetic_trace_recorded_in_breakdown(self):
-        roi = compute_roi(
-            runbook_class="pool_exhaustion.md",
-            base_minutes=45,
-            confidence=0.9,
-            error_timestamp="2026-08-14T10:00:00Z",
-            created_at="2026-08-14T10:01:00Z",
-            synthetic_trace=True,
-        )
-        items = {b["item"] for b in roi["breakdown"]}
-        assert "synthetic_trace_id" in items
-        assert roi["tool_time_minutes"] == pytest.approx(1.0)
 
-    def test_invalid_timestamps_degrade_to_null_not_error(self):
-        roi = compute_roi(
-            runbook_class="db_latency.md",
-            base_minutes=90,
-            confidence=1.0,
-            error_timestamp="not-a-date",
-            created_at="2026-08-14T10:05:00Z",
-        )
-        assert roi["tool_time_minutes"] is None
-        assert roi["time_saved_minutes"] is None
+async def test_roi_backfilled_stale_stamp_reports_honest_processing_time(db) -> None:
+    """The backfill scenario (tasks 4.2): the event was stamped 5 hours ago
+    and is posted NOW. v2's basis booked 5h of agent time -> a NEGATIVE
+    time saved. v3: agent_seconds is the honest (tiny) processing time and
+    time_saved stays positive at the estimate."""
+    state = _state(event_timestamp=datetime.now(timezone.utc) - timedelta(hours=5))
+    roi = await compute_roi(db, state)
+    assert roi.agent_seconds < 60.0
+    assert roi.time_saved_minutes > 0
+    # The estimate: fallback base (no citations) + the conf-0.9 credit.
+    assert roi.manual_base_minutes == FALLBACK_BASE_MINUTES
+    expected = FALLBACK_BASE_MINUTES + 54.0 - roi.agent_seconds / 60.0
+    assert roi.time_saved_minutes == pytest.approx(expected, abs=0.05)
+
+
+async def test_roi_future_received_at_floors_agent_seconds(db) -> None:
+    """A future stamp (clock skew on the reporter's side cannot reach the
+    basis, but a skewed SERVER clock can): agent_seconds floors at 0 and
+    time_saved stays at the estimate — never negative."""
+    state = _state(received_at=datetime.now(timezone.utc) + timedelta(hours=1))
+    roi = await compute_roi(db, state)
+    assert roi.agent_seconds == 0.0
+    assert roi.time_saved_minutes == pytest.approx(FALLBACK_BASE_MINUTES + 54.0)
+
+
+# ---------------------------------------------------------------------------
+# D2 — the confidence credit scales WITH confidence
+# ---------------------------------------------------------------------------
+
+
+async def test_roi_confidence_credit_scales_with_confidence(db) -> None:
+    """conf 0.9 earns 54 minutes of credit; conf 0.0 earns ZERO (v1's
+    60 x (1 - conf) paid 60 minutes for a failed RCA). The estimate moves
+    with the credit: 180 + 54 vs 180 + 0."""
+    high = await compute_roi(db, _state(confidence=0.9))
+    assert high.adjustment_factors["confidence_adjustment"] == pytest.approx(54.0)
+    assert high.time_saved_minutes == pytest.approx(
+        FALLBACK_BASE_MINUTES + 54.0 - high.agent_seconds / 60.0, abs=0.05
+    )
+
+    zero = await compute_roi(db, _state(confidence=0.0))
+    assert zero.adjustment_factors["confidence_adjustment"] == pytest.approx(0.0)
+    assert zero.time_saved_minutes == pytest.approx(
+        FALLBACK_BASE_MINUTES - zero.agent_seconds / 60.0, abs=0.05
+    )
+
+
+# ---------------------------------------------------------------------------
+# v2's honesty mechanism survives: approval wait is still subtracted
+# ---------------------------------------------------------------------------
+
+
+async def test_roi_approval_wait_still_subtracted(db) -> None:
+    """The APPROVAL path: the row's park time (created 40s ago, decided
+    just now) is subtracted from agent time — a state received 45s ago
+    reports ~5s of agent time, not 45s. Human time is attributed
+    separately (approval_wait_seconds), never double-counted."""
+    now = datetime.now(timezone.utc)
+    await insert_approval_if_absent(
+        db,
+        thread_id=THREAD,
+        incident_fp="f" * 16,
+        service="person-api",
+        action="reset_pool",
+        target="person-api",
+        risk_class="high",
+        confidence=0.9,
+        mode="approval",
+        status="APPROVED",
+        created_at=_ts(now - timedelta(seconds=40)),
+        decided_at=_ts(now),
+    )
+    state = _state(
+        received_at=now - timedelta(seconds=45),
+        policy=PolicyDecision(
+            mode="APPROVAL_REQUIRED",
+            risk_class="high",
+            reasons=["reset_pool is high risk — approval required (D8)"],
+        ),
+    )
+    roi = await compute_roi(db, state)
+    assert roi.approval_wait_seconds == pytest.approx(40.0, abs=2.0)
+    assert roi.agent_seconds == pytest.approx(5.0, abs=3.0)  # 45s wall - 40s wait

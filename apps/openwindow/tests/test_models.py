@@ -123,3 +123,43 @@ class TestIncidentValidationErrors:
                 confidence=1.5,
                 target_resource="resource",
             ).full_clean()
+
+
+class TestIncidentPolicyFields:
+    """sentinel-ops-v3 Task 2.1: the policy gate's decision fields —
+    nullable, defaulting to null (the clean legacy case for pre-v3 rows)."""
+
+    def test_policy_fields_default_null(self):
+        """+v: An incident created without the fields (any pre-v3 writer)
+        has both policy columns null."""
+        incident = Incident.objects.create(
+            root_cause="some error",
+            confidence=0.5,
+            target_resource="resource",
+        )
+        db_incident = Incident.objects.get(pk=incident.pk)
+        assert db_incident.policy_mode is None
+        assert db_incident.policy_reason is None
+
+    def test_policy_fields_store_and_retrieve(self):
+        """+v: The documented modes store and retrieve verbatim."""
+        for mode in ("AUTO", "APPROVAL_REQUIRED", "MANUAL_REVIEW"):
+            incident = Incident.objects.create(
+                root_cause=f"error for {mode}",
+                confidence=0.5,
+                target_resource="resource",
+                policy_mode=mode,
+                policy_reason=f"reason for {mode}",
+            )
+            db_incident = Incident.objects.get(pk=incident.pk)
+            assert db_incident.policy_mode == mode
+            assert db_incident.policy_reason == f"reason for {mode}"
+
+    def test_policy_mode_choices_documented(self):
+        """+v: The model documents the gate's three-outcome domain — the
+        dashboard and any future validator read it from here."""
+        assert set(Incident.PolicyMode.values) == {
+            "AUTO",
+            "APPROVAL_REQUIRED",
+            "MANUAL_REVIEW",
+        }

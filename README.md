@@ -2,7 +2,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-End-to-end, no-mock AIOps loop: a real fault in a real service is reported up, root-caused by a real local LLM against a local runbook knowledge base, surfaced on a real dashboard with a measured ROI, and — once approved — executed back through the system. Everything runs on this machine: uv only, no Docker, no mocks in any verification code, and the real LLM at `127.0.0.1:8000/v1` is the only LLM used (no fallback/fake-LLM verification paths).
+End-to-end, no-mock AIOps loop: a real fault in a real service is reported up, root-caused by a real local LLM against a local runbook knowledge base, surfaced on a real dashboard with a measured ROI, and — once approved — executed back through the system. Everything runs on this machine: uv only, no Docker, and the real LLM at `127.0.0.1:8000/v1` is the only LLM used (no fallback/fake-LLM verification paths). The no-mock claim is **scoped**: the integration suite and `certify.py` are mock-free by construction, while unit tests inject deterministic doubles via protocol injection — never `unittest.mock.patch` of internals (design D12; detail in the Sentinel README).
 
 ## System map
 
@@ -10,17 +10,17 @@ End-to-end, no-mock AIOps loop: a real fault in a real service is reported up, r
 |---|---|---|
 | LLM (operator-run server) | `8000` | Qwen model at `http://127.0.0.1:8000/v1` (OpenAI-compatible); the only LLM in any verification path |
 | PostgreSQL (Homebrew) | `5432` | `person_api` database with the `workers` table (200K rows after the loader); test suites get unique temporary `openwindow_test_<uuid>` databases, migrated before use and dropped on teardown |
-| aiops-sentinel | `8001` | `GET /health`, `POST /api/v1/analyze`, `POST /api/v1/execute`, `GET /api/v1/executions` |
+| aiops-sentinel | `8001` | LangGraph RCA service: `GET /health`, `POST /api/v1/analyze`, `POST /api/v1/execute` (approve/reject), `GET /api/v1/approvals`, `GET /api/v1/operations`, `GET /api/v1/executions`, `POST /api/v1/rag/reindex`, MCP at `/mcp` |
 | person-api | `8002` | FastAPI worker service with X-Request-ID middleware, structured JSON logging (real OTel trace/span ids), pool + cache telemetry, DB query timeout guard, `/test/db-delay` chaos route, and the 5xx-only Sentinel error reporter |
-| openwindow | `8003` | Django incident store + dashboard: `GET /health/`, `POST /api/v1/incidents`, `GET /dashboard/`, `GET /dashboard/data/`, incident approve |
+| openwindow | `8003` | Django incident store + dashboard: `GET /health/`, `POST /api/v1/incidents`, `GET /dashboard/`, `GET /dashboard/data/`, approval queue + decision/acknowledge/reconcile/retry proxies |
 
-Data flow: person-api emits one structured JSON log line per request (`request_id`/`trace_id` from the live OTel span). On **5xx only** (never 4xx), the error reporter sends the original response first, then a background task POSTs the error event to Sentinel `POST /api/v1/analyze` (30s timeout, failures logged and swallowed, no retries in v1; unset `SENTINEL_URL` = complete no-op). Sentinel correlates the event's trace against its runbook knowledge base, asks the local LLM for a strictly-validated RCA (root cause, confidence, evidence citations with trace ids, whitelisted dry-run action), computes the ROI (knowledge-base baseline manual estimate vs measured tool time), and ingests the incident into openwindow with duplicate suppression. The dashboard (`/dashboard/`, 10s polling of `/dashboard/data/`) shows each incident with its citations, dry-run payload, and a time-saved card (runbook class, base + adjustments, measured tool time, saved; null ROI renders as unavailable). Approving an incident calls Sentinel `POST /api/v1/execute`, which records the execution (visible in `GET /api/v1/executions`) and the incident becomes `EXECUTED`.
+Data flow: person-api emits one structured JSON log line per request (`request_id`/`trace_id` from the live OTel span). On **5xx only** (never 4xx), the error reporter sends the original response first, then a background task POSTs the error event to Sentinel `POST /api/v1/analyze` (30s timeout, failures logged and swallowed; unset `SENTINEL_URL` = complete no-op). Sentinel runs the event through its LangGraph RCA pipeline — correlate + FTS5 runbook retrieval, a grounded local-LLM diagnosis with **verified citations**, a deterministic policy gate (AUTO / APPROVAL_REQUIRED / MANUAL_REVIEW), and an ROI v2 report — then ingests the incident into openwindow with duplicate suppression. The dashboard (`/dashboard/`, 10s polling of `/dashboard/data/`) shows each incident with its citations, dry-run payload, and a time-saved card. Pending decisions live in the **approval queue** (`/dashboard/approvals/`), the sole decision surface: approving or rejecting posts server-side to Sentinel `POST /api/v1/execute`, which executes the whitelisted action through the in-process MCP tool, records the attempt (visible in `GET /api/v1/executions`), and the graph writes the incident to `EXECUTED` through openwindow's guarded status route.
 
 ## Repository layout
 
 ```
 services/person-api/       the instrumented worker service (FastAPI)
-services/aiops-sentinel/   the AIOps engine + HTTP service (correlator, retriever, orchestrator, ROI)
+services/aiops-sentinel/   the AIOps engine + HTTP service (LangGraph pipeline, runbook RAG, MCP tools, policy gate, ROI v2)
 apps/openwindow/           incident store + dashboard (Django)
 chaos/                     chaos harness — real failure scenarios against the stack
 integration/               no-mock live E2E suite (spawns real services, real Postgres, real LLM)
@@ -36,7 +36,7 @@ One uv environment for the whole repo: a single `pyproject.toml`, a single `uv.l
 Prerequisites (no installs are performed by this repo):
 
 1. Local PostgreSQL on `localhost:5432` with a `person_api` database and `workers` table (Homebrew `postgresql@16` is the reference setup; see `reports/baseline.md`).
-2. A real LLM server on `http://127.0.0.1:8000/v1` (OpenAI-compatible). The live-harness model pin in `integration/conftest.py` must be an id your server advertises (current pin: `Qwen3.8-27B-oQ4e-mtp`).
+2. A real LLM server on `http://127.0.0.1:8000/v1` (OpenAI-compatible) serving the model Sentinel pins. The model id has a single source — `services/aiops-sentinel/aiops_sentinel/config.py`'s `QWEN_MODEL` default (current: `Qwen4-35B-A3B-oQ4e-mtp`); the harness and certify import it (D1) and never pin their own, so your server must advertise that id (override with `SENTINEL_QWEN_MODEL` to swap).
 
 Then, from the repo root:
 
@@ -55,23 +55,16 @@ Individual suites: `uv run pytest tests/ -v` from inside each member directory. 
 ./scripts/kill_sentinel_ops.sh     # stops all three; ports 8001–8003 freed
 ```
 
-The launch script starts each service with the canonical env (Postgres URL, `SENTINEL_URL`, the LLM endpoint, ingest/callback URLs), waits for a 200 from each health endpoint before starting the next, and leaves logs + pids in `/tmp/sentinel-ops/`. Health probes: `http://127.0.0.1:8002/health`, `http://127.0.0.1:8001/health`, `http://127.0.0.1:8003/health/`.
+Every service binds loopback (`127.0.0.1`). The launch script gives person-api its Postgres DSN, `SENTINEL_URL`, and `OTEL_TEST_MODE=1`; starts Sentinel with **no** env vars (its `Settings` defaults win — model id, base URL, service URLs; override per-knob with `SENTINEL_*`); and starts openwindow with its Django settings. It waits for a 200 from each health endpoint before starting the next, and leaves logs + pids in `/tmp/sentinel-ops/`. Health probes: `http://127.0.0.1:8002/health`, `http://127.0.0.1:8001/health`, `http://127.0.0.1:8003/health/`.
 
 ## openwindow dev commands
 
-The `openwindow` package is installed into the shared env by `uv sync`, from the repo root:
-
-```sh
-uv run openwindow          # the monitoring/execution loop (runner/loop_runner.py)
-uv run openwindow-api      # the API runner (runner/api_runner.py; serves openwindow.api.app via uvicorn)
-```
-
-Django dashboard server:
+The `openwindow` package is installed into the shared env by `uv sync`. Run the dashboard server (Django) from `apps/openwindow`:
 
 ```sh
 cd apps/openwindow
 DJANGO_DEBUG=true DJANGO_ALLOWED_HOSTS=127.0.0.1,localhost \
-  uv run python manage.py runserver 8003 --noreload
+  uv run python manage.py runserver 127.0.0.1:8003 --noreload
 ```
 
 ## Certification and the SLO gate
@@ -99,6 +92,7 @@ reports/certification-<ts>.md       certify.py output: all eight sections + over
 - Each member directory has its own README with API/scheme detail; `openspec/changes/` holds the full design (D1–D14).
 
 ## License
+
 MIT License
 
 Copyright (c) 2026 narasimharao-singamaneni

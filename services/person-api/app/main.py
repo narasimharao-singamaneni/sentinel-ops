@@ -1,18 +1,16 @@
-import asyncio
-
 from fastapi import FastAPI
-from starlette.responses import RedirectResponse, JSONResponse
-from starlette.middleware.cors import CORSMiddleware
+from starlette.responses import RedirectResponse
 
 from app.config import settings
 from app.core.logging import setup_logger
-from app.database import engine, async_session_factory
 from app.error_reporter import SentinelErrorReporterMiddleware
 from app.http_middleware import RequestIdMiddleware, StructuredRequestLoggingMiddleware
 from app.middleware import ConcurrencyLimiterMiddleware
 from app.otel import configure_tracer
 from app.schemas import ErrorDetail
+from app.remediation import router as remediation_router
 from app.telemetry import router as telemetry_router
+from app.test_routes import create_test_router
 from app.workers import create_worker_router
 
 logger = setup_logger()
@@ -28,13 +26,12 @@ app = FastAPI(
     ),
 )
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+# M1: no CORS middleware. Verified no cross-origin consumer exists — the
+# dashboard polls same-origin (/dashboard/data/, /incidents/<id>/approve/)
+# and every other consumer (chaos, integration, certify, Sentinel's error
+# reporter path) is server-side httpx, which CORS does not govern. The
+# v1 wildcard-with-credentials is gone for good; if a browser-facing
+# cross-origin consumer ever appears, narrow to that exact origin.
 
 app.add_middleware(ConcurrencyLimiterMiddleware)
 
@@ -73,6 +70,16 @@ app.include_router(
 
 app.include_router(telemetry_router)
 
+# v2 task 4.1 — the remediation surface (sentinel's execute_remediation
+# POSTs here; production route, not test-gated — see app/remediation.py).
+app.include_router(remediation_router)
+
+# M3: fault-injection routes mount only in test mode (OTEL_TEST_MODE=1 or
+# TESTING=true) — the production route table carries no /test/* endpoints.
+_test_router = create_test_router()
+if _test_router is not None:
+    app.include_router(_test_router)
+
 
 @app.get("/", include_in_schema=False)
 async def redirect_to_docs():
@@ -82,47 +89,3 @@ async def redirect_to_docs():
 @app.get("/health")
 async def health_check():
     return {"status": "healthy"}
-
-
-@app.get("/test/delay", include_in_schema=False)
-async def test_delay(delay: float = 0.2):
-    await asyncio.sleep(delay)
-    return {"delayed": True}
-
-
-@app.get("/test/db-delay", include_in_schema=False)
-async def test_db_delay(delay: float = 0.2):
-    """Execute a real PostgreSQL pg_sleep(N) through the normal session.
-
-    PostgreSQL only. delay <= DB_QUERY_TIMEOUT -> 200, otherwise 504.
-    On 504 the DB session/connection and any request state are released.
-    """
-    if engine.dialect.name != "postgresql":
-        return JSONResponse(
-            status_code=503,
-            content={"detail": "engine unsupported: /test/db-delay requires PostgreSQL"},
-        )
-
-    from sqlalchemy import text
-
-    session = async_session_factory()
-    try:
-        try:
-            await asyncio.wait_for(
-                session.execute(text(f"SELECT pg_sleep({float(delay)})")),
-                timeout=settings.DB_QUERY_TIMEOUT,
-            )
-        except asyncio.TimeoutError:
-            await session.close()
-            return JSONResponse(
-                status_code=504,
-                content={
-                    "detail": (
-                        f"database query timeout after {settings.DB_QUERY_TIMEOUT}s "
-                        f"(pg_sleep {float(delay)}s exceeded DB_QUERY_TIMEOUT)"
-                    )
-                },
-            )
-        return {"delayed": True, "db_delay": True, "delay": float(delay)}
-    finally:
-        await session.close()

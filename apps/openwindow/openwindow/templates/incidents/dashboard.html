@@ -5,17 +5,25 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>OpenWindow — Sentinel Ops Control Desk</title>
     <style>
+        /* Dark Control Desk theme: every color below is a token — no
+           component hardcodes a palette value it could read from here. */
         :root {
-            --bg: #f6f8fa;
-            --surface: #ffffff;
-            --border: #d9e0e7;
-            --text: #1f2933;
-            --muted: #616e7c;
-            --accent: #2563eb;
-            --new: #2f855a;
-            --approved: #6b46c1;
-            --executed: #2b6cb0;
-            --duplicate: #b7791f;
+            --bg: #0b0f14;
+            --surface: #131a22;
+            --surface-2: #1a232e;
+            --surface-3: #222e3b;
+            --border: #2c3947;
+            --text: #e6edf3;
+            --muted: #92a0af;
+            --accent: #58a6ff;
+            --new: #3fb27f;
+            --approved: #b49dfa;
+            --executed: #58a6ff;
+            --duplicate: #d29922;
+            --danger: #f85149;
+            --warning: #d29922;
+            --code-bg: #0d1117;
+            --radius: 8px;
         }
         * { box-sizing: border-box; }
         body {
@@ -23,32 +31,250 @@
             background: var(--bg);
             color: var(--text);
             margin: 0;
-            padding: 24px 32px 48px;
+            padding: 20px 28px 48px;
         }
-        header h1 { font-size: 1.4rem; margin: 0 0 2px; }
-        header .subtitle { color: var(--muted); font-size: 0.875rem; margin: 0 0 20px; }
-        .chips { display: flex; flex-wrap: wrap; gap: 12px; margin-bottom: 20px; }
-        .chip {
+        button:focus-visible, input:focus-visible, textarea:focus-visible, summary:focus-visible {
+            outline: 2px solid var(--accent);
+            outline-offset: 2px;
+        }
+
+        /* --- top bar --- */
+        .topbar {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: flex-start;
+            justify-content: space-between;
+            gap: 12px;
+            margin-bottom: 18px;
+        }
+        .topbar h1 { font-size: 1.35rem; margin: 0 0 2px; }
+        .topbar .subtitle { color: var(--muted); font-size: 0.875rem; margin: 0; }
+        .topbar-pills { display: flex; flex-wrap: wrap; gap: 8px; }
+        .pill {
+            display: inline-flex;
+            align-items: center;
+            gap: 7px;
             background: var(--surface);
             border: 1px solid var(--border);
-            border-radius: 8px;
-            padding: 10px 18px;
-            min-width: 110px;
+            border-radius: 999px;
+            padding: 5px 12px;
+            font-size: 0.75rem;
+            color: var(--muted);
+            white-space: nowrap;
         }
-        .chip .chip-label {
+        .pill-dot {
+            width: 8px;
+            height: 8px;
+            border-radius: 50%;
+            background: var(--muted);
+            flex: none;
+        }
+        .pill-ok .pill-dot { background: var(--new); }
+        .pill-bad { border-color: var(--danger); color: var(--danger); }
+        .pill-bad .pill-dot { background: var(--danger); }
+
+        /* --- KPI cards --- */
+        .kpi-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+            gap: 12px;
+            margin-bottom: 18px;
+        }
+        .kpi-card {
+            background: var(--surface);
+            border: 1px solid var(--border);
+            border-radius: var(--radius);
+            padding: 10px 14px 8px;
+        }
+        .kpi-label {
             font-size: 0.6875rem;
             color: var(--muted);
             text-transform: uppercase;
             letter-spacing: 0.06em;
         }
-        .chip .chip-value { font-size: 1.375rem; font-weight: 700; margin-top: 2px; }
-        .chip.chip-saved .chip-value { color: var(--new); }
+        .kpi-value { font-size: 1.375rem; font-weight: 700; margin-top: 2px; }
+        .kpi-spark { height: 24px; margin-top: 4px; color: var(--accent); }
+        .kpi-spark svg { display: block; }
+        .kpi-saved .kpi-spark { color: var(--new); }
+        .kpi-new .kpi-spark { color: var(--new); }
+        .kpi-executed .kpi-spark { color: var(--executed); }
+        .kpi-duplicate .kpi-spark { color: var(--duplicate); }
+        /* Sign-aware total: warning color AND a glyph — never color-only. */
+        .kpi-negative { border-color: var(--warning); }
+        .kpi-negative .kpi-value { color: var(--warning); }
+        .kpi-negative .kpi-spark { color: var(--warning); }
+
+        /* --- filter toolbar --- */
+        .toolbar {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            justify-content: space-between;
+            gap: 10px;
+            margin-bottom: 12px;
+        }
+        .filter-tabs { display: flex; flex-wrap: wrap; gap: 6px; }
+        .filter-tab {
+            border: 1px solid var(--border);
+            background: var(--surface);
+            color: var(--muted);
+            padding: 6px 14px;
+            border-radius: 999px;
+            cursor: pointer;
+            font-size: 0.75rem;
+            font-weight: 600;
+        }
+        .filter-tab:hover { background: var(--surface-2); color: var(--text); }
+        .filter-tab.is-active {
+            background: var(--surface-3);
+            border-color: var(--accent);
+            color: var(--text);
+        }
+        .search-field { display: flex; align-items: center; gap: 8px; }
+        .search-field label { font-size: 0.75rem; color: var(--muted); }
+        .search-input {
+            background: var(--surface);
+            border: 1px solid var(--border);
+            border-radius: 6px;
+            color: var(--text);
+            font: inherit;
+            font-size: 0.8125rem;
+            padding: 6px 10px;
+            min-width: 220px;
+        }
+        .search-input::placeholder { color: var(--muted); }
+
+        /* --- queues / drawers --- */
+        .queue-section, .drawer {
+            background: var(--surface);
+            border: 1px solid var(--border);
+            border-radius: var(--radius);
+            padding: 14px 18px 16px;
+            margin-bottom: 16px;
+        }
+        .queue-section h2 { font-size: 1rem; margin: 0 0 4px; }
+        .drawer { padding: 0; overflow: hidden; }
+        .drawer-toggle {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            width: 100%;
+            background: var(--surface);
+            border: 0;
+            color: var(--text);
+            font: inherit;
+            font-weight: 600;
+            font-size: 0.9375rem;
+            padding: 12px 18px;
+            cursor: pointer;
+            text-align: left;
+        }
+        .drawer-toggle:hover { background: var(--surface-2); }
+        .drawer-title { flex: 1; }
+        .count-badge {
+            background: var(--surface-3);
+            border: 1px solid var(--border);
+            border-radius: 999px;
+            padding: 1px 9px;
+            font-size: 0.6875rem;
+            font-weight: 700;
+            color: var(--muted);
+        }
+        .drawer-caret { color: var(--muted); transition: transform 0.15s ease; }
+        .drawer-toggle[aria-expanded="false"] .drawer-caret { transform: rotate(-90deg); }
+        .drawer-body { padding: 0 18px 16px; }
+        .drawer-body[hidden] { display: none; }
+
+        .feedback { font-size: 0.8125rem; margin: 0 0 10px; }
+        .feedback:empty { margin: 0; }
+        .feedback-ok { color: var(--new); }
+        .feedback-warn { color: var(--duplicate); }
+        .feedback-error { color: var(--danger); }
+        .queue-item {
+            border: 1px solid var(--border);
+            border-radius: 6px;
+            padding: 12px 14px;
+            margin-top: 12px;
+            background: var(--surface-2);
+        }
+        .queue-item-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 6px; }
+        .queue-action { font-weight: 700; font-size: 0.9375rem; }
+        .risk-badge {
+            display: inline-block;
+            padding: 1px 8px;
+            border-radius: 999px;
+            font-size: 0.6875rem;
+            font-weight: 700;
+            text-transform: uppercase;
+            letter-spacing: 0.04em;
+            white-space: nowrap;
+        }
+        .risk-low { background: rgba(63, 178, 127, 0.16); color: var(--new); }
+        .risk-high { background: rgba(248, 81, 73, 0.16); color: var(--danger); }
+        .risk-hint { font-size: 0.75rem; color: var(--muted); }
+        .queue-item-summary { font-size: 0.8125rem; margin-bottom: 8px; }
+        .conf-line { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
+        .conf-bar {
+            display: inline-block;
+            width: 120px;
+            height: 6px;
+            background: var(--surface-3);
+            border-radius: 3px;
+            overflow: hidden;
+        }
+        .conf-fill { display: block; height: 100%; background: var(--accent); }
+        .queue-item-meta {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 12px;
+            font-size: 0.75rem;
+            color: var(--muted);
+            margin: 8px 0;
+        }
+        .expiry { font-weight: 600; color: var(--text); }
+        .queue-item-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+        .action-btn {
+            border: 1px solid var(--border);
+            background: var(--surface-3);
+            color: var(--text);
+            padding: 6px 14px;
+            border-radius: 6px;
+            cursor: pointer;
+            font-size: 0.75rem;
+            font-weight: 600;
+        }
+        .action-btn:hover { background: var(--surface-2); }
+        .action-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+        .action-approve { background: var(--accent); border-color: var(--accent); color: #08111f; }
+        .action-approve:hover { background: #3d8bfd; }
+        .action-reject { color: var(--danger); border-color: var(--danger); }
+        .action-reject:hover { background: rgba(248, 81, 73, 0.12); }
+        .confirm-step { margin-top: 10px; padding-top: 10px; border-top: 1px dashed var(--border); }
+        .confirm-step label { display: block; font-size: 0.75rem; font-weight: 600; margin-bottom: 4px; }
+        .confirm-step textarea {
+            width: 100%;
+            font: inherit;
+            font-size: 0.8125rem;
+            padding: 6px 8px;
+            background: var(--surface);
+            color: var(--text);
+            border: 1px solid var(--border);
+            border-radius: 4px;
+            margin-bottom: 8px;
+        }
+        .confirm-step .action-btn { margin-right: 8px; }
+        .unavailable { color: var(--danger); font-size: 0.8125rem; margin: 12px 0 0; }
+        .empty-note { color: var(--muted); font-size: 0.8125rem; margin: 12px 0 0; }
+        .muted { color: var(--muted); }
+
+        /* --- incidents table (READ-ONLY: no mutating control on any row) --- */
+        .table-wrap { overflow-x: auto; }
         table {
             width: 100%;
             border-collapse: collapse;
             background: var(--surface);
             border: 1px solid var(--border);
-            border-radius: 8px;
+            border-radius: var(--radius);
             overflow: hidden;
         }
         th {
@@ -58,11 +284,12 @@
             text-transform: uppercase;
             letter-spacing: 0.06em;
             color: var(--muted);
-            background: #eef2f6;
+            background: var(--surface-2);
             border-bottom: 1px solid var(--border);
         }
         td { padding: 12px 14px; border-top: 1px solid var(--border); font-size: 0.875rem; vertical-align: top; }
-        .incident-row:hover td { background: #f9fbfd; }
+        .incident-row:hover td { background: var(--surface-2); }
+        .history-table-wrap { overflow-x: auto; }
         .status-badge {
             display: inline-block;
             padding: 2px 10px;
@@ -71,29 +298,65 @@
             font-weight: 600;
             white-space: nowrap;
         }
-        .status-NEW { background: #e6f4ec; color: var(--new); }
-        .status-APPROVED { background: #efeafa; color: var(--approved); }
-        .status-EXECUTED { background: #e7f1fb; color: var(--executed); }
-        .status-DUPLICATE_IGNORED { background: #fbf3e0; color: var(--duplicate); }
-        .confidence { font-weight: 600; white-space: nowrap; }
+        .status-NEW { background: rgba(63, 178, 127, 0.16); color: var(--new); }
+        .status-EXECUTED { background: rgba(88, 166, 255, 0.16); color: var(--executed); }
+        .status-REJECTED { background: rgba(248, 81, 73, 0.16); color: var(--danger); }
+        .status-EXPIRED { background: rgba(210, 153, 34, 0.16); color: var(--duplicate); }
+        .status-ACKNOWLEDGED { background: rgba(63, 178, 127, 0.16); color: var(--new); }
+        .status-AUTO_APPROVED { background: rgba(180, 157, 250, 0.16); color: var(--approved); }
+        .status-SUCCEEDED { background: rgba(63, 178, 127, 0.16); color: var(--new); }
+        .status-FAILED { background: rgba(248, 81, 73, 0.16); color: var(--danger); }
+        .status-UNKNOWN { background: rgba(210, 153, 34, 0.16); color: var(--duplicate); }
+        .status-PENDING { background: var(--surface-3); color: var(--muted); }
+        .status-EXECUTING { background: rgba(88, 166, 255, 0.16); color: var(--executed); }
+        /* Policy flag: TEXT badge + reason, never color-only. */
+        .policy-badge {
+            display: inline-block;
+            margin-top: 4px;
+            padding: 1px 8px;
+            border-radius: 999px;
+            background: rgba(210, 153, 34, 0.16);
+            color: var(--warning);
+            font-size: 0.6875rem;
+            font-weight: 700;
+            letter-spacing: 0.04em;
+            white-space: nowrap;
+        }
+        .policy-reason { font-size: 0.75rem; color: var(--muted); margin-top: 3px; max-width: 260px; }
+        .confidence-pill { font-weight: 600; white-space: nowrap; }
         .confidence-high { color: var(--new); }
         .confidence-medium { color: var(--duplicate); }
-        .confidence-low { color: #c53030; }
+        .confidence-low { color: var(--danger); }
         details.citations { font-size: 0.75rem; color: var(--muted); }
         details.citations summary { cursor: pointer; color: var(--accent); user-select: none; }
-        .citation-list { margin: 8px 0; padding-left: 18px; }
-        .citation-list li { margin-bottom: 8px; }
-        .citation-source { font-weight: 600; color: var(--text); }
-        .citation-ids { margin-top: 2px; }
-        .citation-ids code {
-            background: #eef2f6;
+        .citation-list { margin: 8px 0; padding-left: 0; list-style: none; }
+        .citation-item { margin-bottom: 8px; }
+        .citation-kind {
+            display: inline-block;
+            padding: 0 6px;
+            border-radius: 3px;
+            background: var(--surface-3);
+            border: 1px solid var(--border);
+            font-size: 0.6875rem;
+            font-weight: 700;
+            text-transform: uppercase;
+            letter-spacing: 0.04em;
+            color: var(--text);
+        }
+        .citation-ref {
+            background: var(--code-bg);
             border: 1px solid var(--border);
             padding: 0 4px;
             border-radius: 3px;
             font-size: 0.6875rem;
+            word-break: break-all;
         }
+        .citation-quote { color: var(--muted); font-style: italic; margin-top: 2px; }
+        .citation-verified { color: var(--new); font-weight: 600; }
+        .citation-unverified { color: var(--duplicate); font-weight: 600; }
+        .citation-empty { color: var(--muted); }
         pre.dry-run-payload, pre.raw-log {
-            background: #f2f5f8;
+            background: var(--code-bg);
             border: 1px solid var(--border);
             border-radius: 4px;
             padding: 8px;
@@ -103,12 +366,15 @@
             word-break: break-word;
             margin: 8px 0 0;
         }
+        /* An empty payload routed to manual review says so — never a bare {}. */
+        .dry-run-empty { color: var(--muted); font-style: italic; font-size: 0.75rem; margin-top: 8px; }
         .roi-card {
             border: 1px solid var(--border);
             border-radius: 6px;
             padding: 8px 10px;
-            min-width: 220px;
+            min-width: 230px;
             font-size: 0.75rem;
+            background: var(--surface-2);
         }
         .roi-title {
             font-size: 0.625rem;
@@ -119,77 +385,167 @@
         }
         .roi-line { display: flex; justify-content: space-between; gap: 12px; padding: 1px 0; }
         .roi-line .roi-value { font-weight: 600; white-space: nowrap; }
+        .roi-attr { color: var(--muted); }
+        .roi-adj .roi-value { color: var(--muted); }
         .roi-saved { border-top: 1px solid var(--border); margin-top: 4px; padding-top: 5px; }
         .roi-saved .roi-value { color: var(--new); }
+        /* Sign-aware: negative saved reads as a warning, never success. */
+        .roi-negative { color: var(--warning); }
+        .roi-negative .roi-value { color: var(--warning); }
+        .warn-glyph { font-weight: 700; }
         .roi-unavailable { color: var(--muted); }
-        .approve-btn {
-            background: var(--accent);
-            color: #fff;
-            border: none;
-            padding: 6px 14px;
-            border-radius: 6px;
-            cursor: pointer;
-            font-size: 0.75rem;
-            font-weight: 600;
-        }
-        .approve-btn:hover { background: #1d4ed8; }
-        .action-na { color: var(--muted); }
         .no-incidents {
             text-align: center;
             color: var(--muted);
             padding: 48px;
             background: var(--surface);
             border: 1px dashed var(--border);
-            border-radius: 8px;
+            border-radius: var(--radius);
         }
         .last-updated { color: var(--muted); font-size: 0.75rem; margin-top: 12px; }
     </style>
 </head>
 <body>
-    <header>
-        <h1>OpenWindow — Sentinel Ops Control Desk</h1>
-        <p class="subtitle">AIOps Incident Management &amp; Human Approval</p>
+    {# v4 — the CSRF cookie seed: rendering the token marks the response,
+       so CsrfViewMiddleware sets the csrftoken cookie that the mutating
+       fetches below read into X-CSRFToken. No visible control. #}
+    <form hidden aria-hidden="true">{% csrf_token %}</form>
+    <header class="topbar">
+        <div class="topbar-title">
+            <h1>OpenWindow — Sentinel Ops Control Desk</h1>
+            <p class="subtitle">AIOps Incident Management &amp; Human Approval</p>
+        </div>
+        <div class="topbar-pills">
+            <span class="pill" id="pill-connection" title="Sentinel connection status">
+                <span class="pill-dot" aria-hidden="true"></span>
+                <span id="pill-connection-text">Sentinel {{ sentinel_target }} — checking…</span>
+            </span>
+            <span class="pill" id="pill-health" title="OpenWindow system health">
+                <span class="pill-dot" aria-hidden="true"></span>
+                <span id="pill-health-text">system health — checking…</span>
+            </span>
+            <span class="pill" id="pill-cadence" title="Refresh cadence">
+                <span class="pill-dot" aria-hidden="true"></span>
+                <span>refresh 10s</span>
+            </span>
+        </div>
     </header>
 
-    <div class="chips" id="summary-chips">
-        <div class="chip"><div class="chip-label">Total</div><div class="chip-value" id="chip-total">{{ counts.total }}</div></div>
-        <div class="chip"><div class="chip-label">New</div><div class="chip-value" id="chip-new">{{ counts.new }}</div></div>
-        <div class="chip"><div class="chip-label">Approved</div><div class="chip-value" id="chip-approved">{{ counts.approved }}</div></div>
-        <div class="chip"><div class="chip-label">Executed</div><div class="chip-value" id="chip-executed">{{ counts.executed }}</div></div>
-        <div class="chip"><div class="chip-label">Duplicates</div><div class="chip-value" id="chip-duplicate">{{ counts.duplicate }}</div></div>
-        <div class="chip chip-saved"><div class="chip-label">Total time saved</div><div class="chip-value" id="chip-saved">{{ total_time_saved|floatformat:1 }} min</div></div>
+    <div class="kpi-grid" id="kpi-grid">
+        <div class="kpi-card kpi-total"><div class="kpi-label">Total</div><div class="kpi-value" id="chip-total">{{ counts.total }}</div><div class="kpi-spark" id="spark-total" aria-hidden="true"></div></div>
+        <div class="kpi-card kpi-new"><div class="kpi-label">New</div><div class="kpi-value" id="chip-new">{{ counts.new }}</div><div class="kpi-spark" id="spark-new" aria-hidden="true"></div></div>
+        <div class="kpi-card kpi-executed"><div class="kpi-label">Executed</div><div class="kpi-value" id="chip-executed">{{ counts.executed }}</div><div class="kpi-spark" id="spark-executed" aria-hidden="true"></div></div>
+        <div class="kpi-card kpi-duplicate"><div class="kpi-label">Duplicates</div><div class="kpi-value" id="chip-duplicate">{{ counts.duplicate }}</div><div class="kpi-spark" id="spark-duplicate" aria-hidden="true"></div></div>
+        <div class="kpi-card kpi-saved{% if total_time_saved < 0 %} kpi-negative{% endif %}" id="kpi-saved-card"><div class="kpi-label">Total time saved</div><div class="kpi-value" id="chip-saved">{% if total_time_saved < 0 %}&#9888; {% endif %}{{ total_time_saved|floatformat:1 }} min</div><div class="kpi-spark" id="spark-saved" aria-hidden="true"></div></div>
     </div>
 
-    <table id="incidents-table" {% if not incidents %}hidden{% endif %}>
-        <thead>
-            <tr>
-                <th>ID</th>
-                <th>Status</th>
-                <th>Root Cause</th>
-                <th>Confidence</th>
-                <th>Target</th>
-                <th>Evidence / Dry-run</th>
-                <th>Time Saved</th>
-                <th>Action</th>
-            </tr>
-        </thead>
-        <tbody id="incidents-body">
-            {% for inc in incidents %}
-            {% include "incidents/_incident_row.html" %}
-            {% endfor %}
-        </tbody>
-    </table>
+    <div class="toolbar">
+        <div class="filter-tabs" role="group" aria-label="Incident filter tabs">
+            <button type="button" class="filter-tab is-active" data-tab="all" aria-pressed="true">All</button>
+            <button type="button" class="filter-tab" data-tab="pending" aria-pressed="false">Pending Approval</button>
+            <button type="button" class="filter-tab" data-tab="auto" aria-pressed="false">Auto-Triage</button>
+            <button type="button" class="filter-tab" data-tab="history" aria-pressed="false">History</button>
+        </div>
+        <div class="search-field">
+            <label for="incident-search">Search</label>
+            <input type="search" id="incident-search" class="search-input" placeholder="root cause or target…">
+        </div>
+    </div>
+    <p class="empty-note" id="filter-empty" hidden>No incidents match this filter.</p>
+
+    <section class="queue-section" aria-labelledby="approval-queue-heading">
+        <h2 id="approval-queue-heading">Approval queue</h2>
+        <p class="feedback" id="approval-feedback" role="status"></p>
+        <div id="approval-queue" aria-live="polite"><p class="empty-note">Loading…</p></div>
+    </section>
+
+    <section class="drawer" aria-labelledby="drawer-reconcile-toggle">
+        <button type="button" class="drawer-toggle" id="drawer-reconcile-toggle" aria-expanded="true" aria-controls="drawer-reconcile-body">
+            <span class="drawer-title" id="drawer-reconcile-toggle-label">Reconciliation queue</span>
+            <span class="count-badge" id="reconcile-count">…</span>
+            <span class="drawer-caret" aria-hidden="true">&#9662;</span>
+        </button>
+        <div class="drawer-body" id="drawer-reconcile-body">
+            <p class="feedback" id="reconcile-feedback" role="status"></p>
+            <div id="reconcile-queue" aria-live="polite"><p class="empty-note">Loading…</p></div>
+        </div>
+    </section>
+
+    <section class="drawer" id="decision-history" aria-labelledby="drawer-decisions-toggle">
+        <button type="button" class="drawer-toggle" id="drawer-decisions-toggle" aria-expanded="false" aria-controls="decision-history-body">
+            <span class="drawer-title">Decision history</span>
+            <span class="count-badge" id="decision-count">…</span>
+            <span class="drawer-caret" aria-hidden="true">&#9662;</span>
+        </button>
+        <div class="drawer-body" id="decision-history-body" hidden>
+            <div id="decision-history-feed" aria-live="polite"><p class="empty-note">Loading…</p></div>
+        </div>
+    </section>
+
+    <section class="drawer" id="execution-history" aria-labelledby="drawer-ops-toggle">
+        <button type="button" class="drawer-toggle" id="drawer-ops-toggle" aria-expanded="false" aria-controls="execution-history-body">
+            <span class="drawer-title">Execution history</span>
+            <span class="count-badge" id="execution-count">…</span>
+            <span class="drawer-caret" aria-hidden="true">&#9662;</span>
+        </button>
+        <div class="drawer-body" id="execution-history-body" hidden>
+            <div id="execution-history-feed" aria-live="polite"><p class="empty-note">Loading…</p></div>
+        </div>
+    </section>
+
+    <div class="table-wrap">
+        <table id="incidents-table" {% if not incidents %}hidden{% endif %}>
+            <thead>
+                <tr>
+                    <th>ID</th>
+                    <th>Status</th>
+                    <th>Root Cause</th>
+                    <th>Confidence</th>
+                    <th>Target</th>
+                    <th>Evidence / Dry-run</th>
+                    <th>Created</th>
+                    <th>Time Saved (ROI)</th>
+                </tr>
+            </thead>
+            <tbody id="incidents-body">
+                {% for inc in incidents %}
+                {% include "incidents/_incident_row.html" %}
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
     {% if not incidents %}
     <div class="no-incidents" id="no-incidents">No incidents found. The system is running cleanly.</div>
     {% else %}
     <div class="no-incidents" id="no-incidents" style="display:none;"></div>
     {% endif %}
     <p class="last-updated" id="last-updated"></p>
-
     <script>
     (function () {
         "use strict";
         var POLL_MS = 10000;
+        // The connection pill names the Sentinel target scheme-less: the
+        // offline-assets rule forbids any http(s) URL in the page.
+        var SENTINEL_TARGET = "{{ sentinel_target|escapejs }}";
+        // One poll cadence for the whole page: every section skips its DOM
+        // write when the payload is unchanged, so aria-live announces one
+        // coherent change per tick, not one per poll.
+        var lastJson = {};
+        var confirmThread = null;
+
+        // v4 — CSRF: every mutating fetch rides X-CSRFToken from the
+        // csrftoken cookie (seeded by the hidden csrf-token form the
+        // server rendered into this page). Read-only polls need nothing.
+        function getCookie(name) {
+            var match = document.cookie.match(new RegExp("(^|;\\s*)" + name + "=([^;]*)"));
+            return match ? decodeURIComponent(match[2]) : "";
+        }
+
+        function csrfHeaders(base) {
+            var headers = base || {};
+            headers["X-CSRFToken"] = getCookie("csrftoken");
+            return headers;
+        }
 
         function esc(value) {
             return String(value === null || value === undefined ? "" : value).replace(/[&<>"']/g, function (ch) {
@@ -197,49 +553,457 @@
             });
         }
 
+        // Status badge text mirrors the server-side get_status_display.
+        // v6 (M4): only statuses with real writers remain — APPROVED and
+        // DUPLICATE_IGNORED left the incident vocabulary (decisions live on
+        // Sentinel's approval row; absorbed duplicates are DuplicateHit
+        // ledger rows, never incident states).
+        var STATUS_LABELS = {
+            NEW: "New",
+            EXECUTED: "Executed",
+        };
+
         function confClass(p) { return p >= 80 ? "confidence-high" : p >= 50 ? "confidence-medium" : "confidence-low"; }
-        function fmtMinutes(value, digits) {
-            return (value === null || value === undefined) ? "unavailable" : Number(value).toFixed(digits) + " min";
+        function fmtMins(v) { return (v === null || v === undefined) ? "unavailable" : Number(v).toFixed(2) + " min"; }
+        function fmtSecs(v) { return (v === null || v === undefined) ? "unavailable" : Number(v).toFixed(1) + " s"; }
+
+        // Sentinel writes every timestamp as UTC text; parse defensively and
+        // render expiry/age as TEXT — never an animation whose absence
+        // would convey nothing.
+        function utcDate(iso) {
+            if (!iso) return null;
+            var s = String(iso);
+            if (!/(z|[+-]\d{2}:?\d{2})$/i.test(s)) s += "Z";
+            var d = new Date(s);
+            return isNaN(d.getTime()) ? null : d;
+        }
+        function fmtUtcHm(iso) {
+            var d = utcDate(iso);
+            return d ? d.toISOString().slice(11, 16) + " UTC" : "\u2014";
+        }
+        function fmtDateTime(iso) {
+            var d = utcDate(iso);
+            return d ? d.toISOString().slice(0, 10) + " " + d.toISOString().slice(11, 16) + " UTC" : "\u2014";
+        }
+        function fmtAge(iso) {
+            var d = utcDate(iso);
+            if (!d) return "\u2014";
+            var mins = Math.max(0, Math.round((Date.now() - d.getTime()) / 60000));
+            if (mins < 60) return mins + "m old";
+            if (mins < 2880) return Math.floor(mins / 60) + "h " + (mins % 60) + "m old";
+            return Math.floor(mins / 1440) + "d old";
+        }
+
+        // --- v2 ROI renderer: knowledge-base baseline vs measured tool time.
+        // Every line is auditable; sign-aware — a negative saved value gets
+        // warning semantics (color AND glyph), never success color.
+
+        function adjLine(label, v) {
+            var shown = (v === null || v === undefined) ? "\u2014" : Number(v).toFixed(2) + " min";
+            return '<div class="roi-line roi-adj"><span>' + label + '</span><span class="roi-value">' + shown + "</span></div>";
         }
 
         function roiCardHtml(roi) {
             if (!roi) {
                 return '<div class="roi-card roi-unavailable"><span class="roi-value">time saved: unavailable</span></div>';
             }
+            var af = roi.adjustment_factors || {};
             var html = '<div class="roi-card"><div class="roi-title">knowledge-base baseline vs measured tool time</div>';
-            html += '<div class="roi-line roi-class"><span>runbook</span><span class="roi-value">' + esc(roi.runbook_class || "unknown") + "</span></div>";
-            (roi.breakdown || []).forEach(function (item) {
-                var label = esc(item.item) + (item.count !== null && item.count !== undefined ? " &times;" + esc(item.count) : "");
-                html += '<div class="roi-line roi-item"><span>' + label + '</span><span class="roi-value">' + Number(item.minutes).toFixed(2) + " min</span></div>";
-            });
-            html += '<div class="roi-line roi-tooltime"><span>measured tool time</span><span class="roi-value">' + fmtMinutes(roi.tool_time_minutes, 4) + "</span></div>";
-            html += '<div class="roi-line roi-saved"><span>time saved</span><span class="roi-value">' + fmtMinutes(roi.time_saved_minutes, 2) + "</span></div>";
+            html += '<div class="roi-line roi-base"><span>manual base <span class="roi-attr">(runbook knowledge base)</span></span><span class="roi-value">' + fmtMins(roi.manual_base_minutes) + "</span></div>";
+            html += '<div class="roi-line"><span>agent time</span><span class="roi-value">' + fmtSecs(roi.agent_seconds) + "</span></div>";
+            html += '<div class="roi-line"><span>tool time</span><span class="roi-value">' + fmtSecs(roi.tool_seconds) + "</span></div>";
+            html += '<div class="roi-line"><span>approval wait</span><span class="roi-value">' + fmtSecs(roi.approval_wait_seconds) + "</span></div>";
+            html += adjLine("adj \u00b7 error signatures", af.signature_adjustment);
+            html += adjLine("adj \u00b7 cross-service", af.service_adjustment);
+            html += adjLine("adj \u00b7 confidence credit", af.confidence_adjustment);
+            if (roi.time_saved_minutes !== null && roi.time_saved_minutes !== undefined) {
+                var neg = Number(roi.time_saved_minutes) < 0;
+                html += '<div class="roi-line roi-saved' + (neg ? " roi-negative" : "") + '"><span>time saved' +
+                    (neg ? ' <span class="warn-glyph" aria-hidden="true">&#9888;</span>' : "") +
+                    '</span><span class="roi-value">' + fmtMins(roi.time_saved_minutes) + "</span></div>";
+            } else {
+                html += '<div class="roi-line roi-saved"><span>time saved</span><span class="roi-value">unavailable</span></div>';
+            }
             html += "</div>";
             return html;
         }
 
+        // --- v2 incident row (the table is READ-ONLY: no mutating control
+        // lives here — the approval queue is the sole decision surface) ---
+
         function rowHtml(inc) {
             var conf = Number(inc.confidence) * 100;
+            var policy = inc.policy_mode || "";
+            var search = String(inc.root_cause || "") + " " + String(inc.target_resource || "");
+            // Manual-review flagging: TEXT badge + reason, never color-only.
+            // Legacy null policy renders with no badge at all.
+            var policyBadge = policy === "MANUAL_REVIEW"
+                ? '<span class="policy-badge">MANUAL REVIEW</span>' +
+                  (inc.policy_reason ? '<div class="policy-reason">' + esc(inc.policy_reason) + "</div>" : "")
+                : "";
+            // v2 citations: kind / ref / quote + validator-set verified.
             var citations = (inc.citations || []).map(function (cit) {
-                return "<li><span class=\"citation-source\">" + esc(cit.source || "") + "</span>" +
-                    '<div class="citation-snippet">' + esc(cit.snippet || "") + "</div>" +
-                    '<div class="citation-ids">trace <code>' + esc(cit.trace_id || "—") + "</code> span <code>" + esc(cit.span_id || "—") + "</code></div></li>";
+                var item = '<li class="citation-item"><span class="citation-kind">' + esc(cit.kind || "citation") + "</span> " +
+                    '<code class="citation-ref">' + esc(cit.ref || "\u2014") + "</code>";
+                if (cit.kind === "chunk") {
+                    if (cit.quote) item += '<div class="citation-quote">\u201c' + esc(cit.quote) + "\u201d</div>";
+                    item += cit.verified
+                        ? '<span class="citation-verified">verified</span>'
+                        : '<span class="citation-unverified">unverified</span>';
+                }
+                return item + "</li>";
             }).join("") || '<li class="citation-empty">no citations</li>';
-            var dryRun = esc(JSON.stringify(inc.dry_run_payload || {}, null, 2));
-            var rawLog = inc.raw_log ? '<pre class="raw-log">' + esc(inc.raw_log) + "</pre>" : "";
-            var action = inc.status === "NEW"
-                ? '<button type="button" class="approve-btn" data-id="' + esc(inc.id) + '">Approve</button>'
-                : '<span class="action-na">—</span>';
-            return '<tr class="incident-row" data-id="' + esc(inc.id) + '" data-status="' + esc(inc.status) + '">' +
+            // An empty payload routed to manual review says so — never a bare {}.
+            var hasPayload = inc.dry_run_payload && typeof inc.dry_run_payload === "object" &&
+                Object.keys(inc.dry_run_payload).length > 0;
+            var dryRun = hasPayload
+                ? '<pre class="dry-run-payload">' + esc(JSON.stringify(inc.dry_run_payload, null, 2)) + "</pre>"
+                : '<div class="dry-run-empty">no remediation payload \u2014 manual review</div>';
+            // v8 (M9 trim): the poll wire no longer carries raw_log — the
+            // evidence details fetch it on demand (fillRawLog below), cached
+            // per incident id. The slot starts empty; a null (pruned or
+            // never-present) log fills nothing — the honest empty state. The
+            // initial server-side render still carries the log inline
+            // (_incident_row.html untouched).
+            return '<tr class="incident-row" data-id="' + esc(inc.id) + '" data-status="' + esc(inc.status) +
+                '" data-policy="' + esc(policy) + '" data-search="' + esc(search.toLowerCase()) + '">' +
                 '<td class="cell-id">' + esc(inc.id) + "</td>" +
-                '<td><span class="status-badge status-' + esc(inc.status) + '">' + esc(inc.status) + "</span></td>" +
+                '<td class="cell-status"><span class="status-badge status-' + esc(inc.status) + '">' +
+                esc(STATUS_LABELS[inc.status] || inc.status) + "</span>" + policyBadge + "</td>" +
                 '<td class="cell-root-cause">' + esc(inc.root_cause) + "</td>" +
-                '<td><span class="confidence ' + confClass(conf) + '">' + conf.toFixed(1) + "%</span></td>" +
+                '<td><span class="confidence-pill ' + confClass(conf) + '">' + conf.toFixed(1) + "%</span></td>" +
                 '<td class="cell-target">' + esc(inc.target_resource) + "</td>" +
                 '<td><details class="citations"><summary>evidence &amp; dry-run</summary><ul class="citation-list">' + citations + "</ul>" +
-                '<pre class="dry-run-payload">' + dryRun + "</pre>" + rawLog + "</details></td>" +
-                '<td class="cell-roi">' + roiCardHtml(inc.roi) + "</td>" +
-                '<td class="cell-action">' + action + "</td></tr>";
+                dryRun + '<div class="raw-log-slot"></div></details></td>' +
+                '<td class="cell-time">' + fmtDateTime(inc.created_at) + "</td>" +
+                '<td class="cell-roi">' + roiCardHtml(inc.roi) + "</td></tr>";
+        }
+
+        // --- v8 (M9 trim): on-demand raw log. The poll payload dropped the
+        // heavyweight evidence text; opening a row's evidence details fetches
+        // it once and caches per incident id for the session (spec: the
+        // evidence endpoint is the raw log's sole wire path after ingest).
+        // A pruned or never-present log is null — cached too, fills nothing,
+        // honest empty state (no <pre>, never "undefined").
+
+        var rawLogCache = {};    // incident id (string) -> raw log string | null
+        var rawLogPending = {};  // incident id -> true while a fetch is in flight
+
+        function rawLogHtml(raw) {
+            return raw ? '<pre class="raw-log">' + esc(raw) + "</pre>" : "";
+        }
+
+        function rawLogSlotFor(id) {
+            // Re-find the row by id at fill time: a poll re-render may have
+            // replaced the DOM while a fetch was in flight. Server-rendered
+            // first-paint rows carry no slot (their raw log is inline) — the
+            // lookup simply finds nothing and the cached value waits for the
+            // first re-render.
+            var rows = document.querySelectorAll("#incidents-body .incident-row");
+            for (var i = 0; i < rows.length; i++) {
+                if (rows[i].getAttribute("data-id") === String(id)) {
+                    return rows[i].querySelector(".raw-log-slot");
+                }
+            }
+            return null;
+        }
+
+        function fillRawLog(id) {
+            var key = String(id);
+            if (key in rawLogCache) {
+                var cachedSlot = rawLogSlotFor(key);
+                if (cachedSlot) cachedSlot.innerHTML = rawLogHtml(rawLogCache[key]);
+                return;
+            }
+            if (rawLogPending[key]) return;
+            rawLogPending[key] = true;
+            fetch("/dashboard/incidents/" + encodeURIComponent(id) + "/raw-log/")
+                .then(function (r) {
+                    if (!r.ok) throw new Error("raw-log fetch failed: " + r.status);
+                    return r.json();
+                })
+                .then(function (data) {
+                    delete rawLogPending[key];
+                    rawLogCache[key] = data.raw_log === undefined ? null : data.raw_log;
+                    var slot = rawLogSlotFor(key);
+                    if (slot) slot.innerHTML = rawLogHtml(rawLogCache[key]);
+                })
+                .catch(function () {
+                    // Nothing cached, nothing pending: the next open retries
+                    // (the poll's keep-last-known-state posture).
+                    delete rawLogPending[key];
+                });
+        }
+
+        // <details> toggle events don't bubble — listen in the capture
+        // phase. Only incident rows carry the slot; the approval queue's
+        // evidence details (no .incident-row ancestor) are untouched.
+        document.addEventListener("toggle", function (event) {
+            var det = event.target;
+            if (!det || !det.matches || !det.matches("details.citations")) return;
+            var row = det.closest(".incident-row");
+            if (!row || !det.open) return;
+            fillRawLog(row.getAttribute("data-id"));
+        }, true);
+
+        // --- approval queue (the sole decision surface) ---
+
+        function citationHtml(cit) {
+            var quote = cit.quote ? ' <span class="citation-quote">\u201c' + esc(cit.quote) + "\u201d</span>" : "";
+            var verified = cit.verified
+                ? ' <span class="citation-verified">verified</span>'
+                : ' <span class="citation-unverified">unverified</span>';
+            return '<li class="citation-item"><span class="citation-kind">' + esc(cit.kind) + "</span> " +
+                '<code class="citation-ref">' + esc(cit.ref) + "</code>" + quote + verified + "</li>";
+        }
+
+        function approvalItemHtml(item) {
+            var conf = Number(item.confidence) * 100;
+            var dry = item.dry_run || {};
+            var thread = esc(item.thread_id);
+            // The runbook's risk hint is surfaced as TEXT to the approver —
+            // never a routing input.
+            var hint = item.runbook_risk_hint
+                ? '<span class="risk-hint">runbook risk hint: ' + esc(item.runbook_risk_hint) + "</span>"
+                : "";
+            var citations = (item.citations || []).map(citationHtml).join("") || '<li class="citation-empty">no citations</li>';
+            return '<div class="queue-item" data-thread="' + thread + '">' +
+                '<div class="queue-item-head">' +
+                    '<span class="queue-action">' + esc(item.action) + "</span>" +
+                    // Risk class is a TEXT badge — never color-only.
+                    '<span class="risk-badge risk-' + esc(item.risk_class) + '">' + esc(item.risk_class) + " risk</span>" + hint +
+                "</div>" +
+                '<div class="queue-item-summary">' + esc(item.rca_summary) + "</div>" +
+                // The number is the fact; the bar is decoration (aria-hidden).
+                '<div class="conf-line"><span class="confidence-pill ' + confClass(conf) + '">' + conf.toFixed(1) + "%</span>" +
+                    '<span class="conf-bar" aria-hidden="true"><span class="conf-fill" style="width:' + conf.toFixed(1) + '%"></span></span></div>' +
+                '<details class="citations"><summary>evidence &amp; dry-run</summary><ul class="citation-list">' + citations + "</ul>" +
+                    '<pre class="dry-run-payload">' + esc(JSON.stringify(dry.preview || {}, null, 2)) + "</pre></details>" +
+                '<div class="queue-item-meta">' +
+                    '<span class="expiry">expires ' + fmtUtcHm(item.expires_at) + "</span>" +
+                    "<span>target: " + esc(dry.target || "\u2014") + "</span>" +
+                    "<span>service: " + esc(item.service || "\u2014") + "</span>" +
+                "</div>" +
+                '<div class="queue-item-actions">' +
+                    '<button type="button" class="action-btn action-approve" data-thread="' + thread + '">Approve</button>' +
+                    '<button type="button" class="action-btn action-reject" data-thread="' + thread + '">Reject</button>' +
+                    '<button type="button" class="action-btn action-ack" data-thread="' + thread + '">Acknowledge</button>' +
+                "</div>" +
+                '<div class="confirm-step" hidden>' +
+                    '<label for="approve-note-' + thread + '">Note for the decision record (optional)</label>' +
+                    '<textarea id="approve-note-' + thread + '" rows="2" maxlength="1000"></textarea>' +
+                    '<button type="button" class="action-btn action-confirm" data-thread="' + thread + '">Confirm approve</button>' +
+                    '<button type="button" class="action-btn action-cancel" data-thread="' + thread + '">Cancel</button>' +
+                "</div></div>";
+        }
+
+        // --- reconciliation queue ---
+
+        // Mirrors Sentinel's retry guard: FAILED, or UNKNOWN with a stored
+        // not_applied verdict. The button state mirrors the guard; a stale
+        // click still gets Sentinel's 409 as a plain-text warning.
+        function retryEligible(op) {
+            if (!op) return false;
+            if (op.status === "FAILED") return true;
+            if (op.status === "UNKNOWN") {
+                var rec = op.reconcile;
+                return !!rec && (rec.applied === false || rec.verdict === "not_applied");
+            }
+            return false;
+        }
+
+        function verdictText(rec) {
+            if (!rec || typeof rec !== "object") return "unknown";
+            if (rec.applied === true) return "applied";
+            if (rec.applied === false || rec.verdict === "not_applied") return "not applied";
+            return "unknown";
+        }
+
+        function reconcileItemHtml(op) {
+            var eligible = retryEligible(op);
+            var opId = esc(op.operation_id);
+            var verdict = op.reconcile ? "<span>reconciled: " + esc(verdictText(op.reconcile)) + "</span>" : "";
+            return '<div class="queue-item" data-op="' + opId + '">' +
+                '<div class="queue-item-head">' +
+                    '<span class="queue-action">' + esc(op.action) + "</span>" +
+                    '<span class="risk-badge risk-' + esc(op.risk_class) + '">' + esc(op.risk_class) + " risk</span>" +
+                    '<span class="status-badge status-' + esc(op.status) + '">' + esc(op.status) + "</span>" +
+                "</div>" +
+                '<div class="queue-item-meta">' +
+                    "<span>target: " + esc(op.target || "\u2014") + "</span>" +
+                    "<span>attempts: " + esc(op.attempt_count) + "</span>" +
+                    "<span>age: " + fmtAge(op.created_at) + "</span>" + verdict +
+                "</div>" +
+                // No timer and no automatic reconcile/retry — these buttons
+                // and the CLI equivalents are the only triggers.
+                '<div class="queue-item-actions">' +
+                    '<button type="button" class="action-btn action-reconcile" data-op="' + opId + '">Reconcile</button>' +
+                    '<button type="button" class="action-btn action-retry" data-op="' + opId + '"' + (eligible ? "" : " disabled") + ">Retry</button>" +
+                "</div></div>";
+        }
+
+        // --- decision history (settled rows only, newest first; APPROVED /
+        // AUTO_APPROVED are deliberately absent — their outcome is the
+        // operation's, rendered by the execution history) ---
+
+        function decisionRowHtml(item) {
+            var target = (item.dry_run || {}).target || "\u2014";
+            var note = item.note ? "note: " + esc(item.note) : "\u2014";
+            return "<tr>" +
+                "<td>" + esc(item.action) + "</td>" +
+                "<td>" + esc(target) + "</td>" +
+                '<td><span class="status-badge status-' + esc(item.status) + '">' + esc(item.status) + "</span></td>" +
+                "<td>" + esc(item.approved_by || "\u2014") + "</td>" +
+                "<td>" + esc(fmtDateTime(item.decided_at)) + "</td>" +
+                "<td>" + note + "</td></tr>";
+        }
+
+        function decisionTable(items) {
+            var sorted = items.slice().sort(function (a, b) {
+                return String(b.decided_at || "").localeCompare(String(a.decided_at || ""));
+            });
+            return '<div class="history-table-wrap"><table><thead><tr>' +
+                "<th>Action</th><th>Target</th><th>Decision</th><th>Decided by</th><th>When</th><th>Note</th>" +
+                '</tr></thead><tbody>' + sorted.map(decisionRowHtml).join("") + "</tbody></table></div>";
+        }
+
+        // --- execution history (every operation, AUTO and approved alike,
+        // newest first; UNKNOWN rows point at the reconciliation queue) ---
+
+        function operationRowHtml(op) {
+            var unknownPointer = op.status === "UNKNOWN"
+                ? ' <span class="muted">awaiting reconciliation — the reconciliation queue above is where the operation can be acted on</span>'
+                : "";
+            return "<tr>" +
+                "<td>" + esc(op.action) + "</td>" +
+                "<td>" + esc(op.target || "\u2014") + "</td>" +
+                "<td>" + esc(op.mode || "\u2014") + "</td>" +
+                '<td><span class="status-badge status-' + esc(op.status) + '">' + esc(op.status) + "</span>" + unknownPointer + "</td>" +
+                "<td>" + esc(op.attempt_count) + "</td>" +
+                "<td>" + esc(fmtAge(op.created_at)) + "</td></tr>";
+        }
+
+        function operationTable(items) {
+            var sorted = items.slice().sort(function (a, b) {
+                return String(b.created_at || "").localeCompare(String(a.created_at || ""));
+            });
+            return '<div class="history-table-wrap"><table><thead><tr>' +
+                "<th>Action</th><th>Target</th><th>Mode</th><th>Status</th><th>Attempts</th><th>Age</th>" +
+                '</tr></thead><tbody>' + sorted.map(operationRowHtml).join("") + "</tbody></table></div>";
+        }
+
+        // --- top-bar pills ---
+
+        var sentinelOk = null;
+        function markSentinel(ok) {
+            if (sentinelOk === ok) return;
+            sentinelOk = ok;
+            var pill = document.getElementById("pill-connection");
+            var text = document.getElementById("pill-connection-text");
+            if (pill) {
+                pill.classList.toggle("pill-bad", !ok);
+                pill.classList.toggle("pill-ok", ok);
+            }
+            if (text) text.textContent = "Sentinel " + SENTINEL_TARGET + (ok ? " \u2014 connected" : " \u2014 unreachable");
+        }
+
+        var healthOk = null;
+        function setHealth(ok) {
+            if (healthOk === ok) return;
+            healthOk = ok;
+            var pill = document.getElementById("pill-health");
+            var text = document.getElementById("pill-health-text");
+            if (pill) {
+                pill.classList.toggle("pill-bad", !ok);
+                pill.classList.toggle("pill-ok", ok);
+            }
+            if (text) text.textContent = "system health \u2014 " + (ok ? "healthy" : "degraded");
+        }
+
+        function pollHealth() {
+            fetch("/health/").then(function (r) { return r.json(); }).then(function (data) {
+                setHealth(!!data && data.status === "healthy");
+            }).catch(function () { setHealth(false); });
+        }
+
+        // --- polling: one cadence, every section, change-detected ---
+
+        function setFeedback(id, tone, message) {
+            var el = document.getElementById(id);
+            if (!el) return;
+            el.textContent = message || "";
+            el.className = "feedback" + (message ? " feedback-" + tone : "");
+        }
+
+        function itemByThread(thread) {
+            var items = document.querySelectorAll(".queue-item[data-thread]");
+            for (var i = 0; i < items.length; i += 1) {
+                if (items[i].getAttribute("data-thread") === thread) return items[i];
+            }
+            return null;
+        }
+
+        function itemByOp(opId) {
+            var items = document.querySelectorAll(".queue-item[data-op]");
+            for (var i = 0; i < items.length; i += 1) {
+                if (items[i].getAttribute("data-op") === opId) return items[i];
+            }
+            return null;
+        }
+
+        // A poll re-render must not steal focus; an operator-opened confirm
+        // step is re-opened silently so a concurrent change doesn't eat it.
+        function restoreConfirm() {
+            if (!confirmThread) return;
+            var item = itemByThread(confirmThread);
+            if (!item) { confirmThread = null; return; }
+            var step = item.querySelector(".confirm-step");
+            if (step) step.hidden = false;
+        }
+
+        function setCount(id, value) {
+            if (!id) return;
+            var el = document.getElementById(id);
+            if (el) el.textContent = value;
+        }
+
+        function pollSection(key, url, containerId, renderItems, emptyText, unavailableText, after, countId) {
+            fetch(url).then(function (r) {
+                return r.json().then(function (data) { return { httpOk: r.ok, data: data }; });
+            }).then(function (res) {
+                // The proxy surfaces Sentinel failures (502 unavailable) —
+                // an empty section and a broken poll must never look alike,
+                // and the connection pill flips with the first bad feed.
+                if (!res.httpOk || (res.data && res.data.unavailable)) {
+                    markSentinel(false);
+                    setCount(countId, "\u2014");
+                    var elBad = document.getElementById(containerId);
+                    if (!elBad) return;
+                    if (lastJson[key] === "__unavailable__") return;
+                    lastJson[key] = "__unavailable__";
+                    elBad.innerHTML = '<p class="unavailable">' + esc(unavailableText) + "</p>";
+                    return;
+                }
+                markSentinel(true);
+                var items = (res.data && res.data.items) || [];
+                setCount(countId, items.length);
+                var el = document.getElementById(containerId);
+                if (!el) return;
+                var json = JSON.stringify(res.data);
+                if (lastJson[key] === json) return; // unchanged: no DOM write, no announcement
+                lastJson[key] = json;
+                el.innerHTML = items.length
+                    ? renderItems(items)
+                    : '<p class="empty-note">' + esc(emptyText) + "</p>";
+                if (after) after();
+            }).catch(function () {
+                markSentinel(false);
+                setCount(countId, "\u2014");
+                if (lastJson[key] === "__unavailable__") return;
+                lastJson[key] = "__unavailable__";
+                var el = document.getElementById(containerId);
+                if (el) el.innerHTML = '<p class="unavailable">' + esc(unavailableText) + "</p>";
+            });
         }
 
         function setChip(id, value) {
@@ -247,44 +1011,286 @@
             if (el) el.textContent = value;
         }
 
-        function refresh() {
+        // Sign-aware cumulative total: warning color AND glyph, never color.
+        function setSaved(value) {
+            var card = document.getElementById("kpi-saved-card");
+            var el = document.getElementById("chip-saved");
+            var neg = Number(value) < 0;
+            if (card) card.classList.toggle("kpi-negative", neg);
+            if (el) el.textContent = (neg ? "\u26a0 " : "") + Number(value).toFixed(1) + " min";
+        }
+
+        function stamp() {
+            var el = document.getElementById("last-updated");
+            if (el) el.textContent = "Last updated " + new Date().toLocaleTimeString();
+        }
+
+        // --- KPI sparklines: in-memory ring buffers, empty until at least
+        // two samples exist — never fabricated history, reset on reload ---
+
+        var SPARK_MAX = 40;
+        var sparkData = { total: [], new: [], executed: [], duplicate: [], saved: [] };
+
+        function pushSample(key, value) {
+            var buf = sparkData[key];
+            if (!buf) return;
+            buf.push(Number(value));
+            if (buf.length > SPARK_MAX) buf.shift();
+        }
+
+        function drawSpark(key) {
+            var el = document.getElementById("spark-" + key);
+            if (!el) return;
+            var buf = sparkData[key];
+            if (buf.length < 2) { el.innerHTML = ""; return; }
+            var min = Math.min.apply(null, buf);
+            var max = Math.max.apply(null, buf);
+            var span = max - min;
+            var pts = buf.map(function (v, i) {
+                var x = (i / (buf.length - 1)) * 100;
+                var y = span === 0 ? 12 : 22 - ((v - min) / span) * 20;
+                return x.toFixed(1) + "," + y.toFixed(1);
+            }).join(" ");
+            el.innerHTML = '<svg viewBox="0 0 100 24" preserveAspectRatio="none" width="100%" height="24" aria-hidden="true">' +
+                '<polyline points="' + pts + '" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>';
+        }
+
+        function drawSparks() {
+            Object.keys(sparkData).forEach(drawSpark);
+        }
+
+        // The server-rendered counts are a real first sample; the first poll
+        // adds the second, and only then does a sparkline appear.
+        function seedSparks() {
+            var pairs = [["total", "chip-total"], ["new", "chip-new"],
+                ["executed", "chip-executed"], ["duplicate", "chip-duplicate"], ["saved", "chip-saved"]];
+            pairs.forEach(function (pair) {
+                var el = document.getElementById(pair[1]);
+                if (!el) return;
+                var v = parseFloat(el.textContent.replace(/[^\d.\-]/g, ""));
+                if (!isNaN(v)) pushSample(pair[0], v);
+            });
+        }
+
+        // --- filter tabs + search (client-side, no page reload) ---
+
+        var activeTab = "all";
+        var searchInput = document.getElementById("incident-search");
+
+        // Partition by policy mode and lifecycle: legacy null-policy rows
+        // live in All, and in History once settled. v6 (M4): the partitions
+        // reference only statuses with real writers — NEW and EXECUTED.
+        function tabMatch(tab, policy, status) {
+            if (tab === "pending") {
+                return (policy === "MANUAL_REVIEW" || policy === "APPROVAL_REQUIRED") &&
+                    status === "NEW";
+            }
+            if (tab === "auto") return policy === "AUTO";
+            if (tab === "history") return status === "EXECUTED";
+            return true; // "all"
+        }
+
+        function applyFilters() {
+            var query = searchInput ? searchInput.value.trim().toLowerCase() : "";
+            var rows = document.querySelectorAll("#incidents-body .incident-row");
+            var visible = 0;
+            rows.forEach(function (row) {
+                var show = tabMatch(activeTab, row.getAttribute("data-policy") || "", row.getAttribute("data-status") || "");
+                if (show && query) show = (row.getAttribute("data-search") || "").indexOf(query) !== -1;
+                row.style.display = show ? "" : "none";
+                if (show) visible += 1;
+            });
+            var note = document.getElementById("filter-empty");
+            if (note) note.hidden = !(rows.length > 0 && visible === 0);
+        }
+
+        document.querySelectorAll(".filter-tab").forEach(function (tab) {
+            tab.addEventListener("click", function () {
+                activeTab = tab.getAttribute("data-tab");
+                document.querySelectorAll(".filter-tab").forEach(function (other) {
+                    var on = other === tab;
+                    other.classList.toggle("is-active", on);
+                    other.setAttribute("aria-pressed", on ? "true" : "false");
+                });
+                applyFilters();
+            });
+        });
+        if (searchInput) searchInput.addEventListener("input", applyFilters);
+
+        // --- collapsible drawers: aria-expanded carries the state to AT ---
+
+        document.querySelectorAll(".drawer-toggle").forEach(function (btn) {
+            btn.addEventListener("click", function () {
+                var body = document.getElementById(btn.getAttribute("aria-controls"));
+                var open = btn.getAttribute("aria-expanded") === "true";
+                btn.setAttribute("aria-expanded", open ? "false" : "true");
+                if (body) body.hidden = open;
+            });
+        });
+
+        function pollIncidents() {
             fetch("/dashboard/data/")
                 .then(function (r) { return r.json(); })
                 .then(function (data) {
-                    setChip("chip-total", data.counts.total);
-                    setChip("chip-new", data.counts.new);
-                    setChip("chip-approved", data.counts.approved);
-                    setChip("chip-executed", data.counts.executed);
-                    setChip("chip-duplicate", data.counts.duplicate);
-                    setChip("chip-saved", Number(data.totals.time_saved_minutes).toFixed(1) + " min");
-                    var tbody = document.getElementById("incidents-body");
-                    var empty = document.getElementById("no-incidents");
-                    var table = document.getElementById("incidents-table");
-                    if (tbody) tbody.innerHTML = data.incidents.map(rowHtml).join("");
-                    if (table) table.hidden = data.incidents.length === 0;
-                    if (empty) empty.style.display = data.incidents.length === 0 ? "" : "none";
-                    var stamp = document.getElementById("last-updated");
-                    if (stamp) stamp.textContent = "Last updated " + new Date().toLocaleTimeString();
+                    var json = JSON.stringify(data);
+                    if (lastJson.incidents !== json) {
+                        lastJson.incidents = json;
+                        setChip("chip-total", data.counts.total);
+                        setChip("chip-new", data.counts.new);
+                        setChip("chip-executed", data.counts.executed);
+                        setChip("chip-duplicate", data.counts.duplicate);
+                        setSaved(data.totals.time_saved_minutes);
+                        pushSample("total", data.counts.total);
+                        pushSample("new", data.counts.new);
+                        pushSample("executed", data.counts.executed);
+                        pushSample("duplicate", data.counts.duplicate);
+                        pushSample("saved", data.totals.time_saved_minutes);
+                        drawSparks();
+                        var tbody = document.getElementById("incidents-body");
+                        var empty = document.getElementById("no-incidents");
+                        var table = document.getElementById("incidents-table");
+                        if (tbody) tbody.innerHTML = data.incidents.map(rowHtml).join("");
+                        if (table) table.hidden = data.incidents.length === 0;
+                        if (empty) empty.style.display = data.incidents.length === 0 ? "" : "none";
+                        applyFilters();
+                    }
+                    stamp();
                 })
                 .catch(function () { /* keep last known state on poll failure */ });
         }
 
-        function approveIncident(id) {
-            // No POST unless the operator confirms.
-            if (!window.confirm("Approve and execute the dry-run remediation for incident " + id + "?")) {
-                return;
-            }
-            fetch("/incidents/" + id + "/approve/", { method: "POST" })
-                .then(function () { setTimeout(refresh, 500); })
-                .catch(function () {});
+        function pollAll() {
+            pollIncidents();
+            pollHealth();
+            pollSection("approvals", "/dashboard/approvals/", "approval-queue",
+                function (items) { return items.map(approvalItemHtml).join(""); },
+                "No pending approvals.",
+                "approvals unavailable — retry",
+                restoreConfirm);
+            pollSection("decisions", "/dashboard/decisions/", "decision-history-feed",
+                decisionTable,
+                "No settled decisions yet.",
+                "decision history unavailable — retry",
+                null, "decision-count");
+            pollSection("reconcile", "/dashboard/operations/", "reconcile-queue",
+                function (items) { return items.map(reconcileItemHtml).join(""); },
+                "No operations awaiting reconciliation.",
+                "reconciliation queue unavailable — retry",
+                null, "reconcile-count");
+            pollSection("opshistory", "/dashboard/operations/history/", "execution-history-feed",
+                operationTable,
+                "No operations recorded yet.",
+                "execution history unavailable — retry",
+                null, "execution-count");
+        }
+
+        // --- actions: every POST is same-origin; the proxy talks to
+        // Sentinel server-side (the browser never fetches the API port) ---
+
+        function busy(item, on) {
+            if (!item) return;
+            item.querySelectorAll("button").forEach(function (b) { b.disabled = on; });
+        }
+
+        function submitDecision(thread, approved, note) {
+            var item = itemByThread(thread);
+            busy(item, true);
+            fetch("/dashboard/approvals/" + encodeURIComponent(thread) + "/decision/", {
+                method: "POST",
+                headers: csrfHeaders({ "Content-Type": "application/json" }),
+                body: JSON.stringify({ approved: approved, note: note || null })
+            }).then(function (r) { return r.json(); }).then(function (data) {
+                setFeedback("approval-feedback", data.ok ? "ok" : "warn", data.message || "");
+                busy(item, false);
+                pollAll();
+            }).catch(function () {
+                setFeedback("approval-feedback", "warn",
+                    "Sentinel unreachable — decision NOT recorded (no claim happened, so a retry is safe).");
+                busy(item, false);
+            });
+        }
+
+        function acknowledgeThread(thread) {
+            var item = itemByThread(thread);
+            busy(item, true);
+            fetch("/dashboard/approvals/" + encodeURIComponent(thread) + "/acknowledge/", {
+                method: "POST",
+                headers: csrfHeaders({ "Content-Type": "application/json" }),
+                body: JSON.stringify({})
+            }).then(function (r) { return r.json(); }).then(function (data) {
+                setFeedback("approval-feedback", data.ok ? "ok" : "warn", data.message || "");
+                busy(item, false);
+                pollAll();
+            }).catch(function () {
+                setFeedback("approval-feedback", "warn", "Sentinel unreachable — acknowledge NOT recorded.");
+                busy(item, false);
+            });
+        }
+
+        function postOperation(action, opId) {
+            var item = itemByOp(opId);
+            busy(item, true);
+            fetch("/dashboard/operations/" + action + "/", {
+                method: "POST",
+                headers: csrfHeaders({ "Content-Type": "application/json" }),
+                body: JSON.stringify({ operation_id: opId })
+            }).then(function (r) { return r.json(); }).then(function (data) {
+                setFeedback("reconcile-feedback", data.ok ? "ok" : "warn", data.message || "");
+                busy(item, false);
+                pollAll();
+            }).catch(function () {
+                setFeedback("reconcile-feedback", "warn",
+                    "Sentinel unreachable — " + action + " NOT started.");
+                busy(item, false);
+            });
+        }
+
+        function openConfirm(thread) {
+            closeConfirm();
+            var item = itemByThread(thread);
+            if (!item) return;
+            var step = item.querySelector(".confirm-step");
+            if (!step) return;
+            step.hidden = false;
+            confirmThread = thread;
+            // Operator-initiated: focus follows the action into the note
+            // field, so the keyboard path never needs a pointer.
+            var note = step.querySelector("textarea");
+            if (note) note.focus();
+        }
+
+        function closeConfirm() {
+            document.querySelectorAll(".confirm-step").forEach(function (step) { step.hidden = true; });
+            confirmThread = null;
+        }
+
+        function submitConfirm(thread) {
+            var item = itemByThread(thread);
+            var note = item ? item.querySelector(".confirm-step textarea") : null;
+            var text = note ? note.value : "";
+            closeConfirm();
+            submitDecision(thread, true, text);
         }
 
         document.addEventListener("click", function (event) {
-            var btn = event.target.closest ? event.target.closest(".approve-btn") : null;
-            if (btn) approveIncident(btn.getAttribute("data-id"));
+            var btn = event.target.closest ? event.target.closest("button") : null;
+            if (!btn) return;
+            var thread = btn.getAttribute("data-thread");
+            var op = btn.getAttribute("data-op");
+            if (btn.classList.contains("action-approve")) openConfirm(thread);
+            else if (btn.classList.contains("action-cancel")) closeConfirm();
+            else if (btn.classList.contains("action-confirm")) submitConfirm(thread);
+            else if (btn.classList.contains("action-reject")) { closeConfirm(); submitDecision(thread, false, ""); }
+            else if (btn.classList.contains("action-ack")) acknowledgeThread(thread);
+            else if (btn.classList.contains("action-reconcile")) postOperation("reconcile", op);
+            else if (btn.classList.contains("action-retry")) postOperation("retry", op);
         });
 
-        setInterval(refresh, POLL_MS);
+        // Fill the "Loading…" placeholders immediately, then poll on one
+        // cadence for the whole page.
+        seedSparks();
+        pollAll();
+        setInterval(pollAll, POLL_MS);
     })();
     </script>
 </body>

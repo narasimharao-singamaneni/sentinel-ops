@@ -72,6 +72,9 @@ class _Receiver:
         self.url = f"http://127.0.0.1:{self.port}"
         self.received: list[dict] = []
         self.received_at: list[float] = []
+        # v4 D1 — the Authorization header each analyze post rode (None =
+        # no header), so the reporter's token presentation is testable.
+        self.received_headers: list[str | None] = []
         self.connections: int = 0
 
         self.app = FastAPI()
@@ -87,6 +90,7 @@ class _Receiver:
                 await asyncio.sleep(self.stall)
             body = await request.json()
             self.received.append(body)
+            self.received_headers.append(request.headers.get("authorization"))
             self.received_at.append(time.monotonic())
             return {"ok": True}
 
@@ -312,3 +316,37 @@ class TestReporterNegative:
         await asyncio.sleep(0.5)
         assert receiver.connections == 0, "unset SENTINEL_URL must produce zero outbound connections"
         assert receiver.received == []
+
+
+class TestReporterControlToken:
+    """v4 D1 — the reporter presents the shared control-plane token on its
+    analyze posts when configured (Sentinel's analyze route is a mutator
+    behind its own gate). Unconfigured: no header rides and Sentinel
+    fail-closes its side — the chain stays closed. The SENTINEL_URL-unset
+    no-op needs no token (covered above)."""
+
+    async def test_report_presents_control_token_when_configured(
+        self, client: AsyncClient, receiver: _Receiver, monkeypatch
+    ):
+        monkeypatch.setattr(settings, "SENTINEL_URL", receiver.url)
+        monkeypatch.setattr(settings, "SENTINEL_CONTROL_TOKEN", "reporter-tok")
+
+        with pytest.raises(RuntimeError):
+            await client.get("/test/boom", timeout=10)
+
+        ok = await _wait_until(lambda: len(receiver.received) == 1)
+        assert ok, "unhandled exception should be reported"
+        assert receiver.received_headers[0] == "Bearer reporter-tok"
+
+    async def test_report_omits_header_when_token_unconfigured(
+        self, client: AsyncClient, receiver: _Receiver, monkeypatch
+    ):
+        monkeypatch.setattr(settings, "SENTINEL_URL", receiver.url)
+        monkeypatch.setattr(settings, "SENTINEL_CONTROL_TOKEN", None)
+
+        with pytest.raises(RuntimeError):
+            await client.get("/test/boom", timeout=10)
+
+        ok = await _wait_until(lambda: len(receiver.received) == 1)
+        assert ok, "unhandled exception should be reported"
+        assert receiver.received_headers[0] is None  # no header when unconfigured

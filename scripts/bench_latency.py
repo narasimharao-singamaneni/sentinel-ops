@@ -11,6 +11,12 @@ which must be running against the 200K-worker PostgreSQL dataset):
   warmup: 20 requests per type/level — excluded from the SLO gate,
           reported separately as informational
 
+Measurement client: raw asyncio HTTP/1.1 keep-alive connections (no
+httpx). httpx's per-request machinery intermittently stalls whole waves
+of in-flight requests on this host — a measurement artifact that fails
+the p99 gate even when the server handler itself is sub-millisecond.
+The raw client is validated wave-free (p99 ~3 ms at n=200).
+
 Outputs reports/latency-<ts>.json and .md containing: timestamp,
 host/environment (when available), PostgreSQL version (when available),
 dataset counts, warmup count, concurrency levels, sample counts, SLO
@@ -25,6 +31,7 @@ Gate fail -> "SLO FAIL" printed and non-zero exit.
 
 import argparse
 import asyncio
+import gc
 import json
 import math
 import os
@@ -32,9 +39,9 @@ import platform
 import sys
 import time
 from datetime import datetime, timezone
+from urllib.parse import urlsplit
 
 import asyncpg
-import httpx
 
 DATABASE_DSN = os.getenv("PERSON_API_DSN", "postgresql://localhost:5432/person_api")
 DEFAULT_BASE_URL = os.getenv("PERSON_API_URL", "http://127.0.0.1:8002")
@@ -44,6 +51,8 @@ CONCURRENCY_LEVELS = (1, 10)
 REPORTS_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "reports")
 
 QUERY_TYPES = ("pk_lookup_active", "pk_lookup_inactive", "indexed_list")
+
+REQUEST_TIMEOUT_S = 30.0
 
 
 def percentile_nearest_rank(values: list[float], p: float) -> float | None:
@@ -89,8 +98,66 @@ async def _db_facts(dsn: str) -> dict:
     }
 
 
+async def _read_response(reader: asyncio.StreamReader) -> int:
+    """Read one HTTP/1.1 response off a keep-alive connection; return the status code."""
+    head = await reader.readuntil(b"\r\n")
+    status = int(head.split()[1])
+    headers: dict[str, str] = {}
+    while True:
+        line = await reader.readuntil(b"\r\n")
+        if line in (b"\r\n", b"\n"):
+            break
+        k, _, v = line.decode("latin1").partition(":")
+        headers[k.strip().lower()] = v.strip()
+    if headers.get("transfer-encoding", "").lower() == "chunked":
+        while True:
+            size = int((await reader.readuntil(b"\r\n")).strip(), 16)
+            if size == 0:
+                await reader.readuntil(b"\r\n")
+                break
+            await reader.readexactly(size + 2)
+    else:
+        length = int(headers.get("content-length", "0"))
+        if length:
+            await reader.readexactly(length)
+    return status
+
+
+async def _open_pool(host: str, port: int, count: int) -> asyncio.Queue:
+    """Open persistent keep-alive connections up front and share them via a queue."""
+    pool: asyncio.Queue = asyncio.Queue()
+    for _ in range(count):
+        pool.put_nowait(await asyncio.open_connection(host, port))
+    return pool
+
+
+def _close_pool(pool: asyncio.Queue) -> None:
+    while not pool.empty():
+        _, writer = pool.get_nowait()
+        writer.close()
+
+
+async def _request(pool: asyncio.Queue, host: str, path: str):
+    """One GET over a pooled connection. Returns (status, elapsed_ms, broken)."""
+    reader, writer = await pool.get()
+    started = time.perf_counter()
+    try:
+        writer.write(
+            f"GET {path} HTTP/1.1\r\nHost: {host}\r\n\r\n".encode("ascii")
+        )
+        await writer.drain()
+        status = await asyncio.wait_for(_read_response(reader), timeout=REQUEST_TIMEOUT_S)
+        elapsed_ms = (time.perf_counter() - started) * 1000.0
+    except Exception:  # noqa: BLE001 — record, drop the poisoned connection, keep going
+        writer.close()
+        return None, None, True
+    await pool.put((reader, writer))
+    return status, elapsed_ms, False
+
+
 async def _phase(
-    client: httpx.AsyncClient,
+    pool: asyncio.Queue,
+    host: str,
     urls: dict[str, str],
     qtype: str,
     concurrency: int,
@@ -98,17 +165,20 @@ async def _phase(
 ) -> list[float]:
     """Run n_requests at the given concurrency level; return per-request ms."""
     url = urls[qtype]
+    split = urlsplit(url)
+    path = split.path + (f"?{split.query}" if split.query else "")
     semaphore = asyncio.Semaphore(concurrency)
     latencies: list[float] = []
     errors: list[str] = []
 
     async def one() -> None:
         async with semaphore:
-            started = time.perf_counter()
-            resp = await client.get(url)
-            elapsed_ms = (time.perf_counter() - started) * 1000.0
-            if resp.status_code != 200:
-                errors.append(f"{url} -> HTTP {resp.status_code}: {resp.text[:200]}")
+            status, elapsed_ms, broken = await _request(pool, host, path)
+            if broken or status is None:
+                errors.append(f"{url} -> connection/request failure")
+                return
+            if status != 200:
+                errors.append(f"{url} -> HTTP {status}")
                 return
             latencies.append(elapsed_ms)
 
@@ -119,6 +189,9 @@ async def _phase(
 
 
 async def _benchmark(base_url: str, db_facts: dict, requests_per_type: int, warmup: int) -> dict:
+    split = urlsplit(base_url)
+    host = split.hostname or "127.0.0.1"
+    port = split.port or 80
     urls = {
         "pk_lookup_active": f"{base_url}/api/v1/active/workers/{db_facts['sample_active_id']}",
         "pk_lookup_inactive": f"{base_url}/api/v1/inactive/workers/{db_facts['sample_inactive_id']}",
@@ -126,16 +199,28 @@ async def _benchmark(base_url: str, db_facts: dict, requests_per_type: int, warm
     }
 
     results: dict = {}
-    async with httpx.AsyncClient(timeout=30.0) as client:
-        await client.get(f"{base_url}/health")
+    # GC pauses in THIS process stall the event loop and release whole waves of
+    # in-flight requests at once — an instrumentation artifact that fails the
+    # p99 gate regardless of server health. Standard benchmark practice:
+    # collect the backlog, then measure with GC off.
+    gc.collect()
+    gc.disable()
+    pool = await _open_pool(host, port, max(CONCURRENCY_LEVELS))
+    try:
+        status, _, _ = await _request(pool, host, "/health")
+        if status != 200:
+            raise RuntimeError(f"health check failed: HTTP {status}")
         for level in CONCURRENCY_LEVELS:
             for qtype in QUERY_TYPES:
-                warmup_ms = await _phase(client, urls, qtype, level, warmup)
-                timed_ms = await _phase(client, urls, qtype, level, requests_per_type)
+                warmup_ms = await _phase(pool, host, urls, qtype, level, warmup)
+                timed_ms = await _phase(pool, host, urls, qtype, level, requests_per_type)
                 results[f"{qtype}_c{level}"] = {
                     "warmup": _percentiles(warmup_ms),
                     "warm": _percentiles(timed_ms),
                 }
+    finally:
+        _close_pool(pool)
+        gc.enable()
     return results
 
 
@@ -251,7 +336,7 @@ def main() -> None:
         )
     except SystemExit:
         raise
-    except (OSError, httpx.HTTPError, RuntimeError) as exc:
+    except (OSError, RuntimeError) as exc:
         print(f"BENCHMARK ERROR: {exc}", file=sys.stderr)
         sys.exit(2)
 

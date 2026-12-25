@@ -1,5 +1,6 @@
 import logging
 import uuid
+from types import SimpleNamespace
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import func, select
@@ -21,8 +22,30 @@ from app.schemas import WorkerCreate, WorkerUpdate, WorkerOut, WorkerListRespons
 logger = logging.getLogger(__name__)
 
 
-def create_worker_router(worker_status: str, *, cache_enabled: bool = False, default_limit: int = 20) -> APIRouter:
+# D2 (sentinel-ops-v10 M2): constructor-injection seam for the read-cache
+# ops. Default None keeps the module-level functions from app.cache —
+# production behavior unchanged. The ordering regression test (D2) injects
+# a recording double whose invalidate hook reads the worker row through an
+# INDEPENDENT session: seeing the post-mutation value proves commit
+# preceded invalidation. Zero-mock rule: constructor argument only.
+_DEFAULT_CACHE_OPS = SimpleNamespace(
+    get_worker=get_worker,
+    set_worker=set_worker,
+    invalidate_worker=invalidate_worker,
+    record_cache_hit=record_cache_hit,
+    record_cache_miss=record_cache_miss,
+)
+
+
+def create_worker_router(
+    worker_status: str,
+    *,
+    cache_enabled: bool = False,
+    default_limit: int = 20,
+    cache_ops=None,
+) -> APIRouter:
     router = APIRouter()
+    ops = cache_ops if cache_ops is not None else _DEFAULT_CACHE_OPS
 
     @router.post(
         "/workers",
@@ -55,9 +78,9 @@ def create_worker_router(worker_status: str, *, cache_enabled: bool = False, def
     async def get_worker_by_id(worker_id: str, session: AsyncSession = Depends(get_session)):
         if cache_enabled:
             cache_key = f"worker:{worker_status}:{worker_id}"
-            cached = await get_worker(cache_key)
+            cached = await ops.get_worker(cache_key)
             if cached:
-                record_cache_hit()
+                ops.record_cache_hit()
                 return WorkerOut(**cached)
 
         stmt = select(Worker).where(Worker.id == worker_id, Worker.status == worker_status)
@@ -72,8 +95,8 @@ def create_worker_router(worker_status: str, *, cache_enabled: bool = False, def
 
         if cache_enabled:
             cache_key = f"worker:{worker_status}:{worker_id}"
-            record_cache_miss()
-            await set_worker(cache_key, out.model_dump(mode="json"), ttl=settings.CACHE_TTL)
+            ops.record_cache_miss()
+            await ops.set_worker(cache_key, out.model_dump(mode="json"), ttl=settings.CACHE_TTL)
 
         return out
 
@@ -106,9 +129,17 @@ def create_worker_router(worker_status: str, *, cache_enabled: bool = False, def
                 detail="Update caused a conflict",
             )
 
+        # M2 (sentinel-ops-v10 D2): commit INSIDE the handler BEFORE the
+        # invalidation. With invalidation riding on the get_session
+        # teardown commit, a reader arriving in the invalidate→commit
+        # window would repopulate the cache with the pre-mutation row
+        # (READ COMMITTED) and the stale entry would live a full TTL past
+        # the mutation. expire_on_commit=False keeps to_dict() safe after.
+        await session.commit()
+
         if cache_enabled:
             cache_key = f"worker:{worker_status}:{worker_id}"
-            await invalidate_worker(cache_key)
+            await ops.invalidate_worker(cache_key)
 
         out = WorkerOut(**worker.to_dict())
         return out
@@ -125,9 +156,14 @@ def create_worker_router(worker_status: str, *, cache_enabled: bool = False, def
         await session.delete(worker)
         await session.flush()
 
+        # M2 (sentinel-ops-v10 D2): same ordering as update_worker —
+        # commit before invalidating, so a repopulating reader can never
+        # cache the pre-delete row.
+        await session.commit()
+
         if cache_enabled:
             cache_key = f"worker:{worker_status}:{worker_id}"
-            await invalidate_worker(cache_key)
+            await ops.invalidate_worker(cache_key)
 
         return {"message": "Worker deleted successfully"}
 

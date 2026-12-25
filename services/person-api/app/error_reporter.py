@@ -46,9 +46,18 @@ def get_pending_report_tasks() -> set[asyncio.Task]:
 
 async def _report(sentinel_url: str, event: dict) -> None:
     url = sentinel_url.rstrip("/") + "/api/v1/analyze"
+    # v4 D1: present the shared control-plane token when configured —
+    # Sentinel's analyze route is a mutator behind its own gate. Read at
+    # call time (the settings singleton), so tests can flip it. Unconfigured
+    # -> no header rides and Sentinel fail-closes its side (the chain stays
+    # closed); the SENTINEL_URL-unset no-op above needs no token.
+    headers: dict[str, str] = {}
+    token = settings.SENTINEL_CONTROL_TOKEN
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
     try:
         async with httpx.AsyncClient(timeout=REPORT_TIMEOUT) as client:
-            resp = await client.post(url, json=event)
+            resp = await client.post(url, json=event, headers=headers)
         logger.info(
             json.dumps(
                 {

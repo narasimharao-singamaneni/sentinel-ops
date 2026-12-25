@@ -4,6 +4,7 @@ import asyncpg
 import httpx
 
 import conftest as harness
+import e2e_helpers
 
 
 async def test_all_three_services_ready(live_stack: dict):
@@ -48,10 +49,38 @@ async def test_dashboard_data_endpoint_on_fresh_temp_db(live_stack: dict):
 
     assert response.status_code == 200
     data = response.json()
-    for key in ("total", "new", "approved", "executed", "duplicate"):
+    # v6 (M4): total / new / executed / duplicate (the DuplicateHit ledger) —
+    # the approved chip key is gone (nothing writes APPROVED).
+    for key in ("total", "new", "executed", "duplicate"):
         assert isinstance(data["counts"][key], int), f"counts.{key} missing or non-int: {data['counts']}"
+    assert "approved" not in data["counts"], f"the dead approved chip must be gone: {data['counts']}"
     assert isinstance(data["totals"]["time_saved_minutes"], (int, float))
     assert isinstance(data["incidents"], list)
     if data["counts"]["total"] == 0:
         assert data["totals"]["time_saved_minutes"] == 0
         assert data["incidents"] == []
+
+
+async def test_untokened_mutator_is_refused_401(live_stack: dict):
+    """v4 D1/D2 — the control-plane gate is live on the harness stack: a
+    mutator POST with no Bearer credential is refused 401 BEFORE the body is
+    parsed (zero ingestion, the graph never invoked), read-only GETs never
+    consult the token, and the configured credential itself reaches body
+    validation. The tokened probe sends MALFORMED JSON on purpose: the decode
+    error 422s at parsing — proof the gate passed the credential without
+    running a single graph invocation or writing a row."""
+    async with httpx.AsyncClient(base_url=live_stack["sentinel"], timeout=10.0) as anon:
+        resp = await anon.post("/api/v1/analyze", content=b"not json")
+        assert resp.status_code == 401, f"untokened analyze must be refused 401: {resp.status_code}"
+        # Read-only routes never consult the token — untokened, they still answer.
+        assert (await anon.get("/api/v1/approvals")).status_code == 200
+
+    async with httpx.AsyncClient(
+        base_url=live_stack["sentinel"],
+        timeout=10.0,
+        headers=e2e_helpers.control_auth_headers(live_stack["control_token"]),
+    ) as authed:
+        resp = await authed.post("/api/v1/analyze", content=b"not json")
+        assert resp.status_code == 422, (
+            f"tokened analyze must pass the gate and fail body parsing (422): {resp.status_code}"
+        )

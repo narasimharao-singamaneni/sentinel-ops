@@ -406,9 +406,6 @@
     </style>
 </head>
 <body>
-    {# v4 — the CSRF cookie seed: rendering the token marks the response,
-       so CsrfViewMiddleware sets the csrftoken cookie that the mutating
-       fetches below read into X-CSRFToken. No visible control. #}
     <form hidden aria-hidden="true">{% csrf_token %}</form>
     <header class="topbar">
         <div class="topbar-title">

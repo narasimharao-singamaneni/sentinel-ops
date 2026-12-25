@@ -14,12 +14,33 @@ __pycache__/
 *.sqlite
 .pytest_cache/
 reports/run*_master.log
+# Generated certification/latency reports (local, reproducible; embed host info)
+reports/
 apps/openwindow/state.json
 apps/openwindow/availability.json
 integration/logs/
+# v10 (sentinel-ops-v10 D8): scratch — probe scripts and notes live here,
+# untracked but kept on disk (non-destructive retirement)
+tmp/
 
 # Local LLM model cache (omlx/HuggingFace weights, multi-GB — local only)
 scripts/omlx/
+
+# Build artifacts
+build/
+dist/
+
+# Coverage / tool caches
+.coverage
+.coverage.*
+htmlcov/
+coverage.xml
+.mypy_cache/
+.ruff_cache/
+
+# Local render scratch (mockup/visual-export artifacts, never committed)
+scratch/
+render-scratch/
 
 # Environments
 .env

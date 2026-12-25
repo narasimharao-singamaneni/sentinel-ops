@@ -216,3 +216,6 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Sentinel v2 state (D4/D9 — one SQLite file, WAL; gitignored)
+state/

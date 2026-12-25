@@ -111,8 +111,12 @@ def _signature_variants(signature: str) -> list[str]:
     return [v for v in (snake, camel) if v and v != signature]
 
 
-# System prompt: schema contract + whitelist + citation rule (design
-# prompt-assembly section). No model name appears in the prompt (D1).
+# System prompt: schema contract + whitelist + action-choice guidance +
+# citation rule (design prompt-assembly section). No model name appears in
+# the prompt (D1). The action-choice guidance is generic on purpose — it
+# tells the model to FOLLOW runbook-corroborated evidence, never which
+# evidence maps to which action (the runbooks carry that), and the policy
+# gate stays the sole enforcer: it re-checks the whitelist regardless.
 _SYSTEM_PROMPT = (
     "You are the root-cause-analysis engine of a local AI-ops reference "
     "stack. Analyze the incident and answer with a single JSON object that "
@@ -120,7 +124,14 @@ _SYSTEM_PROMPT = (
     "\n"
     "Remediation whitelist — dry_run_action must be one of: flush_cache, "
     "reset_pool, manual_review. Choose manual_review whenever the evidence "
-    "does not support a whitelisted action; never propose anything else.\n"
+    "does not support a whitelisted action; never propose anything else. "
+    "When retrieved chunks corroborate a whitelisted action — the "
+    "incident's symptoms match a runbook's documented symptoms and that "
+    "runbook prescribes the action — propose that action rather than "
+    "deferring to manual_review. Conflicting or insufficient evidence "
+    "(e.g., a different failure mode implied by status codes or timeouts) "
+    "outranks a runbook match; in that case manual_review remains correct."
+    "\n"
     "\n"
     "Citation rule: cite chunk ids from the provided context only; never "
     "invent ids. Every chunk citation must quote the chunk body verbatim."

@@ -376,7 +376,8 @@ async def test_history_unavailable_degrades_but_completes(db, settings, http, re
 
 
 async def test_prompt_carries_schema_contract_and_chunks(db, settings, http, remote) -> None:
-    """The system prompt states the whitelist + the citation rule (never
+    """The system prompt states the whitelist + the action-choice guidance
+    (follow runbook-corroborated evidence) + the citation rule (never
     invent ids); the user message embeds the incident JSON and the chunks
     as nameable {chunk_id, doc_id, section, body_excerpt} entries;
     temperature is 0; no model name in the prompt (D1)."""
@@ -395,6 +396,7 @@ async def test_prompt_carries_schema_contract_and_chunks(db, settings, http, rem
     assert temperature == 0.0
     system = messages[0]["content"]
     assert "flush_cache" in system and "reset_pool" in system  # whitelist
+    assert "corroborate" in system  # action-choice guidance (demo-reliability nudge)
     assert "never invent ids" in system  # citation rule
     assert settings.QWEN_MODEL not in system  # no model name in the prompt
     user = json.loads(messages[1]["content"])

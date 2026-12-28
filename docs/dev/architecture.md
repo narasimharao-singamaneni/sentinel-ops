@@ -117,7 +117,7 @@ graph LR
 
   PA -->|"5xx events: POST /api/v1/analyze<br/>(fire-and-forget, real trace_id, Bearer if configured)"| SENT
   PA <--> PG
-  SENT -->|"RCA calls (json_schema strict)"| LLM
+  SENT -->|"RCA calls (raw JSON, in-band schema)"| LLM
   SENT -->|"ingest: POST /api/v1/incidents<br/>status → EXECUTED · ROI write-back<br/>(all Bearer-tokened machine calls)"| OW
   OW -->|"decision proxy: POST /api/v1/execute<br/>(server-side httpx — browser stays same-origin)"| SENT
   SENT -->|"remediation: POST /api/v1/remediation/{action}<br/>+ telemetry reads (Bearer control token)"| PA
@@ -203,7 +203,7 @@ invocation site (D4).
 graph TD
   START([START — incident event]) --> N1
   N1["1. correlate_and_retrieve<br/>fingerprint + dedupe window · FTS5 runbook retrieval<br/>distinct signatures/services (real ROI inputs)"] --> N2
-  N2["2. diagnose_rca<br/>complete_structured(LLMRCAOutput) → RCAResult.from_llm<br/>json_schema strict · 1 repair retry · fallback on failure<br/>build_dry_run when action ≠ manual_review — payload frozen downstream"] --> N3
+  N2["2. diagnose_rca<br/>complete_structured(LLMRCAOutput) → RCAResult.from_llm<br/>unconstrained completion · in-band schema · 1 repair retry · fallback on failure<br/>build_dry_run when action ≠ manual_review — payload frozen downstream"] --> N3
   N3{"3. policy_gate<br/>pure until interrupt (D8 decision table)"}
   N3 -->|AUTO| N4
   N3 -->|APPROVAL_REQUIRED| INT["interrupt(ApprovalInterruptPayload,<br/>response_schema=ApprovalDecision)<br/>approval row PENDING + TTL · operation row<br/>best-effort openwindow ingest (once per thread, v3)"]
@@ -375,11 +375,16 @@ services/aiops-sentinel/
 Behavior pins:
 
 - **The LLM path is one function**: `complete_structured(LLMRCAOutput)` —
-  `json_schema` strict mode, Pydantic validation as a second layer, exactly
-  one repair retry (`LLM_REPAIR_RETRIES=1`), server-owned fields
+  an unconstrained chat completion (no `response_format`: the reference
+  server's constrained-decoding path degenerates on real-size prompts)
+  with the target JSON Schema delivered **in band** as a prepended system
+  message; the first complete JSON object is extracted from the raw
+  content and Pydantic validation is the sole structural guarantee, with
+  exactly one repair retry (`LLM_REPAIR_RETRIES=1`) and server-owned fields
   (`verified`, `fallback`) absent from the schema the model fills.
   `LLMUnavailable` is the wrapper's only exception; failure rides the RCA
-  fallback, never a 5xx (D7).
+  fallback, never a 5xx (D7). `scripts/check_llm.py` is the live probe for
+  this boundary (exit 0 healthy / 1 degenerate / 2 unreachable / 3 env).
 - **Citation validation halves confidence** per failed citation (D5) — which
   is why `CONFIDENCE_AUTO_THRESHOLD` must be > 0.5: the boot validator
   refuses to start otherwise (v5 M3, §7.1).
@@ -748,7 +753,7 @@ sequenceDiagram
   PA->>PA: real fault — limiter 503 or statement_timeout 504
   PA-->>S: POST /api/v1/analyze (frozen payload, real trace_id, fire-and-forget, Bearer if configured)
   S->>S: correlate_and_retrieve — fingerprint · dedupe window · FTS5 retrieval
-  S->>LLM: complete_structured(LLMRCAOutput) — json_schema strict, 1 repair retry
+  S->>LLM: complete_structured(LLMRCAOutput) — unconstrained completion, in-band schema, 1 repair retry
   LLM-->>S: RCA + citations (failed citations dropped, confidence halved)
   S->>S: policy_gate (pure) — AUTO / APPROVAL_REQUIRED / MANUAL_REVIEW
   S-->>OW: POST /api/v1/incidents (best-effort, once per thread; duplicate → ledger row + 201 duplicate:true)
@@ -1090,7 +1095,7 @@ is the map; v3–v11 amendments are folded in and marked.
 | D4 | HITL: `interrupt()` + `AsyncSqliteSaver` | Pending approvals live in the checkpointer, mirrored into a queryable table (D9); same SQLite file; `DURABILITY="sync"` module constant; gate purity (§14); TTL enforced by the claim UPDATE; server-side authorization on execute; strict-msgpack serde at the saver constructor | Approval state exists in two places — checkpointer = execution truth, table = query truth; insert-if-absent + the EXPIRED check keep them consistent, tests assert it |
 | D5 | Runbook RAG | Lexical FTS5 (`bm25()`) over markdown-section chunks; verified citation contract (`doc_id`, `section`, chunk id, score); corpus = runbooks + chaos signatures + resolved incidents; failed citations are dropped and confidence **halved** — and the auto-approve threshold must be > 0.5 or a halved RCA could auto-execute (v5 M3: boot validator refuses, never clamps) | BM25 misses paraphrases — `symptom_keywords` frontmatter widens the lexical surface; the embedder upgrade path is protocol-shaped but unbuilt, behind a trigger (§15) |
 | D6 | Tools: one typed registry | Every capability defined once (Pydantic in/out + handler + `risk_class`/`requires_approval`/`side_effects` metadata); two consumers, one definition: the graph via the SDK's in-process client, external hosts via the streamable-HTTP mount at `/mcp` | MCP inside a trusted boundary is overhead *if* it forces a second code path — here it forces none; there is no separate audit-write tool (attempts are written inside the execution tool's operation transaction — a second writer to the same records is rejected by design) |
-| D7 | `complete_structured` — the only path to the LLM | `json_schema` strict against `LLMRCAOutput` (server-owned fields like `verified`/`fallback` are absent from the schema the model fills), Pydantic validation as a second layer, exactly one repair retry; `LLMUnavailable` is the wrapper's only exception; never-5xx becomes structural | Strict-mode support verified on the reference model only — a swap warrants one certify run (D12 records the model id for exactly this reason) |
+| D7 | `complete_structured` — the only path to the LLM | Unconstrained completion with the `LLMRCAOutput` schema delivered in band (server-owned fields like `verified`/`fallback` are absent from the schema the model fills); first-complete-object JSON extraction + Pydantic validation as the sole structural guarantee; placeholder `root_cause`/`reasoning` rejected; exactly one repair retry; `LLMUnavailable` is the wrapper's only exception; never-5xx becomes structural | **Lesson (2026-12-25):** the original strict-mode assumption was verified only at a prompt size that didn't trigger the reference server's constrained-decoding degeneracy — live real-size prompts came back as `"..."` placeholders, so `response_format` is withdrawn; the constraint must never be re-added without re-running the variant matrix and `scripts/check_llm.py` |
 | D8 | Policy gate | A pure function of the RCA + the action whitelist: first-match-wins table ending in a fail-safe `MANUAL_REVIEW` default; `AUTO` requires ≥1 verified runbook citation; risk classes from registry metadata; the gate synthesizes an `AUTO_APPROVED` row so every execution is authorized by a row; the gate also performs the best-effort openwindow ingest — once per thread ever, guarded because the gate re-executes on resume (v3 replay guard) | Hardcoded risk classes — adding an action is a code change (correct for a whitelist philosophy); the confidence threshold means certify/demo postures diverge by config (1.1 vs 0.6), and the evidence block must record which was used |
 | D9 | Durable approval + execution store | `approval_requests` + the D14 pair replace v1's unbounded in-memory list; retention-bounded, restart-durable, dashboard-queryable, attributable; `/api/v1/executions` keeps its v1 shape exactly (§12.2); the execute endpoint is the **sole writer of decisions** (claim-style conditional UPDATE) | Two stores again (checkpoint + tables) — same consistency story as D4's mirror: idempotent transitions + status-checked writes + tests |
 | D10 | ROI v2 | Real counters only the durable design can measure: `agent_seconds` — measured from the **server-received** `received_at`, never the event's `timestamp` (v3 D1: a backfilled event used to book hours of "agent time"; the dashboard once summed time saved to −92.8 min), `approval_wait_seconds` (from the approval row — the dominant real-world term), distinct signatures/services computed by correlate from the actual window; write-back checks the response status, one retry, then an honest `failed` label — never a 5xx | `approval_wait` is measurable only for APPROVAL_REQUIRED (AUTO executions report 0 — correct, not missing) |

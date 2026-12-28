@@ -25,7 +25,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 # ---------------------------------------------------------------------------
 # Graph state schemas
@@ -74,20 +74,47 @@ class LLMCitation(BaseModel):
 
 
 class LLMRCAOutput(BaseModel):
-    """Strict json_schema target — the LLM must produce exactly this shape
-    (D7). Server-owned fields are ABSENT by design: ``verified`` (citation
-    validation, D5), ``fallback``, ``fallback_reason`` (degraded state). A
-    strict schema forces the model to fill every property — it cannot
+    """Strict Pydantic parse target — the LLM must produce exactly this shape
+    (D7; the protocol-level json_schema guarantee is withdrawn, see
+    llm/client.py — Pydantic validation is the sole structural guarantee).
+    Server-owned fields are ABSENT by design: ``verified`` (citation
+    validation, D5), ``fallback``, ``fallback_reason`` (degraded state). The
+    complete shape forces the model to fill every property — it cannot
     honestly produce those, so it fabricates them, and a hallucinated
     ``fallback: true`` or ``verified: true`` would ride through untouched.
     RCAResult.from_llm attaches them server-side."""
 
-    root_cause: str
+    # max_length is a SHAPE constraint (same mechanism as ``reasoning``
+    # below), not a content heuristic: it is the guard against the observed
+    # schema-valid repetition-loop degeneracy (review M1) — a runaway
+    # root_cause fails validation and triggers the repair retry instead of
+    # riding through as a "valid" RCA.
+    root_cause: str = Field(max_length=2000)
     confidence: float = Field(ge=0.0, le=1.0)
     evidence_citations: list[LLMCitation] = []
     dry_run_action: Literal["flush_cache", "reset_pool", "manual_review"]
     reasoning: str = Field(max_length=2000)
     roi_inputs: dict[str, float] = {}  # e.g. {"est_manual_minutes": 90}
+
+    @field_validator("root_cause", "reasoning")
+    @classmethod
+    def _reject_placeholder_content(cls, value: str) -> str:
+        """Degenerate-output guard (llm-output-boundary D2): empty,
+        whitespace-only, and the literal ``"..."`` placeholder can never be
+        legitimate RCA content — they are the serving engine's constrained-
+        decoding failure signature, and the pydantic schema validates SHAPE
+        only, so without this guard a placeholder rides through as a
+        "valid" RCA. Deliberately narrow: no length or content heuristics
+        (a short real RCA is legitimate; a sentence containing dots passes —
+        only the exact placeholder forms are rejected). Because the guard
+        lives on the parse target it wires into the client's existing
+        repair-retry automatically: a degenerate first response fails
+        validation, the retry fires, and a second degenerate response
+        raises LLMUnavailable("validation_failed") -> the D7 fail-closed
+        fallback. Placeholder output can never become an RCA."""
+        if value.strip() in ("", "..."):
+            raise ValueError("placeholder RCA content — not evidence")
+        return value
 
 
 class Citation(BaseModel):
@@ -248,6 +275,14 @@ class RoiReport(BaseModel):
     time_saved_minutes: float
     adjustment_factors: dict[str, float] = {}
     writeback_status: Literal["ok", "failed", "not_attempted"] = "not_attempted"
+    # approval-expiry-settlement D4 — the lifecycle outcome the report
+    # tells, derived at finalize from the state the graph already carries.
+    # Additive with an executed default (the D4 legacy rule: rows without
+    # an outcome are treated as executed); compute_roi always sets it
+    # explicitly, so the default is the compatibility floor, never a
+    # silent guess. Non-executed outcomes suppress the savings HEADLINE at
+    # presentation (D5) — the numbers above keep their formulas.
+    outcome: Literal["executed", "rejected", "expired", "manual_review", "not_executed"] = "executed"
 
 
 class GraphState(BaseModel):

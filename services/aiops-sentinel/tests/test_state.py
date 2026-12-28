@@ -118,11 +118,12 @@ def _annotation_types(annotation) -> set:
 
 
 def test_llm_target_cannot_express_server_fields():
-    """A strict json_schema target forces the model to fill every property —
-    it cannot honestly produce ``verified``/``fallback``/``fallback_reason``,
-    so those fields are ABSENT from LLMRCAOutput/LLMCitation by design. A
-    hallucinated ``fallback: true`` or ``verified: true`` would ride through
-    untouched otherwise (D7)."""
+    """The strict Pydantic target forces a complete shape — the model cannot
+    honestly produce ``verified``/``fallback``/``fallback_reason``, so those
+    fields are ABSENT from LLMRCAOutput/LLMCitation by design (the
+    protocol-level json_schema guarantee is withdrawn — llm/client.py owns
+    the parse path now). A hallucinated ``fallback: true`` or ``verified:
+    true`` would ride through untouched otherwise (D7)."""
     llm_fields = set(LLMRCAOutput.model_fields)
     assert not {"fallback", "fallback_reason", "verified"} & llm_fields
     assert set(LLMCitation.model_fields) == {"ref", "quote"}
@@ -130,6 +131,77 @@ def test_llm_target_cannot_express_server_fields():
     rca_fields = set(RCAResult.model_fields)
     assert {"fallback", "fallback_reason"} <= rca_fields
     assert "verified" in set(Citation.model_fields)
+
+
+# ---------------------------------------------------------------------------
+# Placeholder guards (llm-output-boundary D2) — degenerate output can never
+# ride through as a valid RCA; the repair retry fires instead
+# ---------------------------------------------------------------------------
+
+
+def _llm_output(**overrides):
+    fields = {
+        "root_cause": "pool exhaustion",
+        "confidence": 0.8,
+        "evidence_citations": [],
+        "dry_run_action": "reset_pool",
+        "reasoning": "the 503 wall matches the runbook",
+    }
+    fields.update(overrides)
+    return LLMRCAOutput(**fields)
+
+
+@pytest.mark.parametrize("placeholder", ["...", "", "   ", "\n\t "])
+def test_llm_target_rejects_placeholder_root_cause(placeholder):
+    """The observed omlx degeneracy signature — empty/whitespace/literal
+    "..." — fails validation on root_cause (no length or content
+    heuristics: only the exact placeholder forms)."""
+    with pytest.raises(ValidationError):
+        _llm_output(root_cause=placeholder)
+
+
+@pytest.mark.parametrize("placeholder", ["...", "", "   ", "\n\t "])
+def test_llm_target_rejects_placeholder_reasoning(placeholder):
+    with pytest.raises(ValidationError):
+        _llm_output(reasoning=placeholder)
+
+
+def test_llm_target_accepts_short_but_real_content():
+    """A short real RCA is legitimate — the guard rejects placeholder
+    FORMS, never brevity."""
+    out = _llm_output(root_cause="pool exhausted", reasoning="503 wall")
+    assert out.root_cause == "pool exhausted"
+
+
+def test_llm_target_accepts_sentences_containing_dots():
+    """Only the EXACT literal "..." (after strip) is rejected — ellipsis
+    inside a real sentence passes."""
+    out = _llm_output(
+        root_cause="Pool exhaustion... likely limiter saturation.",
+        reasoning="The limiter rejected requests. Confidence is high.",
+    )
+    assert out.root_cause.startswith("Pool exhaustion...")
+
+
+def test_llm_target_rejects_repetition_loop_root_cause():
+    """Review M1: the observed e2e degeneracy was a SCHEMA-VALID repetition
+    loop in root_cause ("database query timeout ... — " x20) that sailed
+    through the placeholder guard. The max_length shape cap (same mechanism
+    reasoning always had) makes a runaway fail validation — the repair
+    retry fires instead of it riding through as a "valid" RCA to the
+    dashboard and the approval queue."""
+    loop = "database query timeout on pg_sleep (1107f1fb) — " * 200
+    assert len(loop) > 2000
+    with pytest.raises(ValidationError):
+        _llm_output(root_cause=loop)
+
+
+def test_llm_target_accepts_root_cause_at_the_cap():
+    """The cap is a shape constraint, not a content judgment: a real 2000-char
+    RCA passes; 2001 chars fails."""
+    assert len(_llm_output(root_cause="x" * 2000).root_cause) == 2000
+    with pytest.raises(ValidationError):
+        _llm_output(root_cause="x" * 2001)
 
 
 def test_from_llm_attaches_server_side_fields():

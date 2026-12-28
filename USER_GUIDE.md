@@ -21,6 +21,7 @@ Reference for the architecture: `docs/dev/architecture.md` (topology, decisions,
   ```
   (Loader is idempotent; it only touches the `workers` table.)
 - A real OpenAI-compatible LLM serving on `http://127.0.0.1:8000/v1` (reference key `1234`). Know the exact model id it advertises: `curl -s http://127.0.0.1:8000/v1/models -H "Authorization: Bearer 1234"`. Sentinel's configured default is `Qwen4-35B-A3B-oQ4e-mtp`; if your server serves something else, export `SENTINEL_QWEN_MODEL=<your model id>`. Sentinel's startup preflight refuses to boot when the configured model isn't served — a wrong pin is a loud startup failure, never a silent fallback.
+- **Before any demo or recording**, run the live LLM output probe: `uv run python scripts/check_llm.py` (repo root, after the stack has been up once so the RAG index exists). It exercises the real RCA path end-to-end — in-band schema, raw-JSON extraction, citation validation — and exits 0 (healthy) / 1 (degenerate output — boundary failure) / 2 (server unreachable) / 3 (missing index or bad settings).
 
 ## 2. Fastest way to verify the whole loop (no manual setup)
 
@@ -231,6 +232,12 @@ uv run python -m aiops_sentinel reindex            # force a wholesale RAG rebui
 ```
 Exit codes: 0 success, 1 guarded refusal (the CLI's vocabulary for 4xx), 2 runtime failure.
 
+From the repo root, the live output-boundary probe (no flags, no mocks — exactly what production sends):
+
+```sh
+uv run python scripts/check_llm.py   # exit 0 healthy / 1 degenerate output / 2 server unreachable / 3 environment error
+```
+
 External MCP hosts (Claude Desktop/Code, Cursor) talk to the same typed tool registry over streamable HTTP at `http://127.0.0.1:8001/mcp` — localhost only; a non-localhost `Host` header gets a 421 by design. Client config lives in `services/aiops-sentinel/README.md`.
 
 ## 8. Operations, reconcile, retry (v2's durable records)
@@ -310,6 +317,7 @@ Retention is automatic: startup prunes execution/attempt rows older than `SENTIN
 | Sentinel refuses to start | Startup preflight: the configured model isn't served. Check `SENTINEL_QWEN_MODEL` against `curl :8000/v1/models`. That exit is correct behavior, not a bug. |
 | Analysis is `degraded: true` / the RCA looks canned | The real LLM path failed (unreachable / timeout / validation). The response carries `fallback: true` + `fallback_reason` (`llm_unavailable`, `timeout`, `validation_failed`), and the policy forces MANUAL_REVIEW. Check `SENTINEL_LLM_TIMEOUT_SECONDS` (default 30) against your model's speed. |
 | LLM calls 401/404 | Key: `SENTINEL_QWEN_API_KEY` (reference server: `1234`). 404 = model id not advertised by the server. |
+| RCA looks degenerate (placeholder/repetitive text, no citations) | Run `uv run python scripts/check_llm.py`. Exit 1 = the output boundary failed against a live model (boundary/model problem — do not demo); exit 2 = the server is down, not a model failure; exit 3 = missing/empty RAG index — `reindex` first. |
 | Execute returns `EXPIRED` | The approval TTL (default 30 min, `SENTINEL_APPROVAL_TTL_MINUTES`) elapsed. An expired approval can never execute — re-trigger the fault for a fresh approval. |
 | Execute returns `ALREADY_DECIDED` | The thread was already decided (or acknowledged) — expected on a double-click; the claim-style guard makes a second decision a no-op. |
 | Operation stuck in `UNKNOWN` | The handler's outcome couldn't be proven (timeout/crash). Reconcile against the target, then retry if the verdict allows — see §8. Never blind-retry. |

@@ -77,3 +77,24 @@ def conf_class(value):
     if v >= 0.5:
         return "confidence-medium"
     return "confidence-low"
+
+
+# approval-expiry-settlement D4/D5 — the non-executed outcomes tell the
+# lifecycle story on the card INSTEAD of a savings headline. The savings
+# number keeps its formula (audit trail intact); the presentation suppresses
+# the headline so no phantom minutes are celebrated.
+OUTCOME_LABELS = {
+    "expired": "approval expired \u2014 not executed",
+    "rejected": "rejected \u2014 not executed",
+    "manual_review": "manual review \u2014 not executed",
+    "not_executed": "not executed",
+}
+
+
+@register.filter
+def outcome_label(value):
+    """The outcome's card wording. An unknown outcome renders its raw value
+    — a future lifecycle is never a blank cell. A MISSING outcome never
+    reaches this filter: the template's legacy branch (no outcome key ==
+    executed, D4's legacy rule) owns the headline instead."""
+    return OUTCOME_LABELS.get(value, value)

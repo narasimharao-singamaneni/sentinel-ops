@@ -118,6 +118,56 @@ class TestDashboardData:
         assert all(row["roi"] is None for row in body["incidents"])
 
 
+class TestCumulativeSavingsExecutedOnly:
+    """approval-expiry-settlement D5 + D4's legacy rule: the cumulative
+    headline sums EXECUTED outcomes only. Non-executed outcomes contribute
+    0 — the analysis was real (agent time stays on each card) but the
+    remediation never ran, so no phantom minutes enter the chip. Rows
+    without an ``outcome`` key are legacy executed rows and keep counting."""
+
+    def _create(self, roi, status=Incident.Status.NEW):
+        return Incident.objects.create(
+            root_cause="Pool exhaustion",
+            confidence=0.85,
+            target_resource="person-api:/api/v1/active/workers",
+            status=status,
+            roi=roi,
+        )
+
+    def test_non_executed_outcomes_contribute_zero(self, client):
+        self._create(dict(make_roi("pool_exhaustion", 44.25), outcome="expired"))
+        self._create(dict(make_roi("pool_exhaustion", 100.5), outcome="rejected"))
+        self._create(dict(make_roi("db_latency", 60.0), outcome="manual_review"))
+        self._create(dict(make_roi("db_latency", 30.0), outcome="not_executed"))
+
+        resp = client.get("/dashboard/data/")
+        assert resp.status_code == 200
+        assert resp.json()["totals"]["time_saved_minutes"] == 0
+        # ...and the dashboard chip agrees (same helper, first paint).
+        page = client.get("/dashboard/").content.decode()
+        assert ">0.0 min<" in page
+
+    def test_executed_and_legacy_rows_still_count(self, client):
+        # Legacy: no outcome key at all — the demo's pre-change rows.
+        self._create(make_roi("pool_exhaustion", 44.25), status=Incident.Status.EXECUTED)
+        # Explicit executed.
+        self._create(dict(make_roi("db_latency", 100.5), outcome="executed"))
+        # One excluded neighbor proves the filter runs per row.
+        self._create(dict(make_roi("pool_exhaustion", 999.0), outcome="expired"))
+
+        resp = client.get("/dashboard/data/")
+        assert resp.status_code == 200
+        assert resp.json()["totals"]["time_saved_minutes"] == pytest.approx(144.75)
+
+    def test_null_roi_still_contributes_zero(self, client):
+        """The pre-existing contract survives the filter: null roi is 0,
+        never a 500."""
+        self._create(None)
+        resp = client.get("/dashboard/data/")
+        assert resp.status_code == 200
+        assert resp.json()["totals"]["time_saved_minutes"] == 0
+
+
 class TestDashboardDataPolicyFields:
     """sentinel-ops-v3 Task 2.2: /dashboard/data/ passes the policy gate's
     decision through raw — null for legacy incidents (pre-v3), the gate's

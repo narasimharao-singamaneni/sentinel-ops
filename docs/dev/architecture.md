@@ -366,7 +366,8 @@ services/aiops-sentinel/
 │   ├── tools/               # registry.py (ToolDef) · handlers.py (the 6 tools + whitelist) · mcp_adapter.py · models.py
 │   ├── store/               # db.py (WAL, plain DDL) · approvals.py · operations.py (guarded transitions, sweep, reconcile)
 │   ├── policy.py            # the D8 decision table (pure)
-│   ├── roi.py               # D10 computation + status-checked write-back
+│   ├── roi.py               # D10 computation + status-checked write-back; derives the lifecycle `outcome`
+│   ├── approval_sweep.py    # expired-approval settlement: PENDING→EXPIRED + resuming parked threads
 │   └── cli.py               # python -m aiops_sentinel (analyze/approvals/acknowledge/reconcile/retry/reindex/preflight)
 ├── state/                   # sentinel.sqlite (gitignored, WAL)
 └── tests/                   # 291 passing
@@ -406,7 +407,13 @@ Behavior pins:
 - **Startup sweeps** (lifespan): retention prunes (`EXECUTION_RETENTION_DAYS=30`
   on the three app tables, `THREAD_RETENTION_DAYS=7` on checkpoint threads —
   settled only, never a PENDING thread), crash sweep `EXECUTING → UNKNOWN`,
-  model-served preflight (a wrong pin is a loud boot failure, D1).
+  model-served preflight (a wrong pin is a loud boot failure, D1), and the
+  **approval sweep** (`APPROVAL_SWEEP_INTERVAL_SECONDS`, default 60; `≤ 0`
+  disables the periodic task, never the boot pass): one pass settles expired
+  PENDING approvals and recovers settled-but-parked threads (the graph resumes
+  through the gate's defensive path — the sweep never decides, the row does),
+  so no incident ages as a zombie approval. Per-row failures are contained;
+  the loop's catch-all means a sweep fault never blocks boot or the app.
 - **Ingest to openwindow lives in `policy_gate`** — best-effort, once per
   thread ever (v3 replay guard); a dashboard outage never blocks the gate.
 
@@ -448,6 +455,19 @@ middleware.
   is fetched on demand per incident (v8 D1 — the poll never carries it).
   `prune_raw_logs --days N` management command: opt-in retention, NULLs
   `raw_log` (never deletes rows); unset config + no flag → inert, exit 0.
+- **ROI card semantics** (approval-expiry-settlement) — the card tells the
+  incident's lifecycle story, not just numbers: an `outcome` of
+  `expired`/`rejected`/`manual_review`/`not_executed` replaces the
+  time-saved headline with the outcome line (agent time stays visible —
+  the analysis was real; the savings headline would celebrate phantom
+  minutes); a roi **without** an `outcome` key is a legacy executed row and
+  keeps the headline; no-roi + `policy_mode=APPROVAL_REQUIRED` + not
+  executed renders "pending approval — no decision yet" instead of the
+  "unavailable" fallback; roi-less non-pending keeps "unavailable". The
+  cumulative time-saved chip (`_total_time_saved`) sums executed outcomes
+  and outcome-absent legacy rows only — non-executed outcomes contribute 0.
+  Both renderers (server-side partial + JS poll re-render) mirror the same
+  branch matrix so polling never overwrites an honest card.
 - **Single-process assumption** — `_INGEST_LOCK`/`_STATUS_LOCK` are process
   locks and everything runs `--noreload`; the multi-worker trigger is
   documented in v6's design D3 (§15).
@@ -549,7 +569,7 @@ therefore the single backup story (one `cp` before a demo):
 | checkpoint tables | `AsyncSqliteSaver` | LangGraph checkpoints — strict-msgpack serde injected at the constructor (§10) |
 | `rag_docs` | RAG index | corpus provenance (source path, content hash) |
 | `rag_chunks` | RAG index | FTS5 virtual table over markdown-section chunks, `porter unicode61`, `bm25()` ranking |
-| `approval_requests` | D9 | lifecycle PENDING → APPROVED / REJECTED / EXPIRED / ACKNOWLEDGED, plus synthesized AUTO_APPROVED |
+| `approval_requests` | D9 | lifecycle PENDING → APPROVED / REJECTED / EXPIRED / ACKNOWLEDGED, plus synthesized AUTO_APPROVED; the approval sweep settles expired PENDING rows (→ EXPIRED) and resumes their parked threads — it never decides, the row does (approval-expiry-settlement) |
 | `operations` | D14 | immutable action definition + authorizing approval ref + evidence + unique `idempotency_key` + lifecycle |
 | `execution_attempts` | D14 | one row per actual handler invocation |
 
@@ -663,6 +683,7 @@ defaults win, operators override per knob.
 | `LLM_TIMEOUT_SECONDS` / `LLM_REPAIR_RETRIES` | `30.0` / `1` | D7 wrapper budget: one repair retry, then fallback |
 | `CONFIDENCE_AUTO_THRESHOLD` | `0.6` | **boot validator refuses ≤ 0.5** — the halving invariant (v5 M3): failed citations halve confidence, so a ≤ 0.5 threshold could auto-execute a halved RCA. Refuses boot, never clamps |
 | `APPROVAL_TTL_MINUTES` | `30` | D4 — an expired approval can never execute; the claim UPDATE enforces it |
+| `APPROVAL_SWEEP_INTERVAL_SECONDS` | `60` | the approval sweep's period — settles expired PENDING approvals + resumes parked threads (`≤ 0` disables the periodic task only; the boot pass always runs). One writer per transition holds: the sweep resumes via the gate's defensive path, never decides |
 | `TOOL_TIMEOUT_SECONDS` | `10.0` | D14 per-attempt side-effect budget; timeout → UNKNOWN, never a blind retry |
 | `HTTP_CLIENT_TIMEOUT_SECONDS` | `15.0` | v11 M-1 — the shared httpx client's explicit timeout (httpx's implicit 5s default was invisible and fired **before** the D14 budget). **Model validator refuses boot unless strictly > `TOOL_TIMEOUT_SECONDS`** — equality is a race (two timers, one deadline); misattribution would name the wrong knob in reconcile wording. Never clamps — same posture as the halving floor |
 | `EXECUTION_RETENTION_DAYS` / `THREAD_RETENTION_DAYS` | `30` / `7` | D9 startup retention sweeps |
@@ -762,6 +783,9 @@ sequenceDiagram
     OP->>OW: decide in the approval queue (CSRF-protected, same-origin)
     OW->>S: POST /api/v1/execute — claims the decision BEFORE resuming the graph
     S->>S: resume — the gate re-executes but only READS the claimed row (§14)
+  else nobody decides — the approval sweep settles it
+    S->>S: sweep — expired PENDING row → EXPIRED · parked graph resumed via the defensive path (never a decision by the sweep)
+    S->>OW: finalize — ROI write-back with outcome "expired" (card: no time-saved headline)
   end
   S->>PA: POST /api/v1/remediation/{action} + Bearer (inside MCP execute_remediation)
   PA-->>S: 2xx → SUCCEEDED · 5xx → UNKNOWN · connect error → FAILED · timeout → UNKNOWN + reconcile (§7.4)
@@ -1098,7 +1122,7 @@ is the map; v3–v11 amendments are folded in and marked.
 | D7 | `complete_structured` — the only path to the LLM | Unconstrained completion with the `LLMRCAOutput` schema delivered in band (server-owned fields like `verified`/`fallback` are absent from the schema the model fills); first-complete-object JSON extraction + Pydantic validation as the sole structural guarantee; placeholder `root_cause`/`reasoning` rejected; exactly one repair retry; `LLMUnavailable` is the wrapper's only exception; never-5xx becomes structural | **Lesson (2026-12-25):** the original strict-mode assumption was verified only at a prompt size that didn't trigger the reference server's constrained-decoding degeneracy — live real-size prompts came back as `"..."` placeholders, so `response_format` is withdrawn; the constraint must never be re-added without re-running the variant matrix and `scripts/check_llm.py` |
 | D8 | Policy gate | A pure function of the RCA + the action whitelist: first-match-wins table ending in a fail-safe `MANUAL_REVIEW` default; `AUTO` requires ≥1 verified runbook citation; risk classes from registry metadata; the gate synthesizes an `AUTO_APPROVED` row so every execution is authorized by a row; the gate also performs the best-effort openwindow ingest — once per thread ever, guarded because the gate re-executes on resume (v3 replay guard) | Hardcoded risk classes — adding an action is a code change (correct for a whitelist philosophy); the confidence threshold means certify/demo postures diverge by config (1.1 vs 0.6), and the evidence block must record which was used |
 | D9 | Durable approval + execution store | `approval_requests` + the D14 pair replace v1's unbounded in-memory list; retention-bounded, restart-durable, dashboard-queryable, attributable; `/api/v1/executions` keeps its v1 shape exactly (§12.2); the execute endpoint is the **sole writer of decisions** (claim-style conditional UPDATE) | Two stores again (checkpoint + tables) — same consistency story as D4's mirror: idempotent transitions + status-checked writes + tests |
-| D10 | ROI v2 | Real counters only the durable design can measure: `agent_seconds` — measured from the **server-received** `received_at`, never the event's `timestamp` (v3 D1: a backfilled event used to book hours of "agent time"; the dashboard once summed time saved to −92.8 min), `approval_wait_seconds` (from the approval row — the dominant real-world term), distinct signatures/services computed by correlate from the actual window; write-back checks the response status, one retry, then an honest `failed` label — never a 5xx | `approval_wait` is measurable only for APPROVAL_REQUIRED (AUTO executions report 0 — correct, not missing) |
+| D10 | ROI v2 | Real counters only the durable design can measure: `agent_seconds` — measured from the **server-received** `received_at`, never the event's `timestamp` (v3 D1: a backfilled event used to book hours of "agent time"; the dashboard once summed time saved to −92.8 min), `approval_wait_seconds` (from the approval row — the dominant real-world term), distinct signatures/services computed by correlate from the actual window; write-back checks the response status, one retry, then an honest `failed` label — never a 5xx. `outcome` (approval-expiry-settlement): the lifecycle story derived at compute time — executed / rejected / expired / manual_review / not_executed; additive field, outcome-absent rows read as executed (the legacy rule); the dashboard suppresses the savings headline for non-executed outcomes and the cumulative chip sums executed-only | `approval_wait` is measurable only for APPROVAL_REQUIRED (AUTO executions report 0 — correct, not missing) |
 | D11 | Packaging + deletion pass | `aiops_sentinel/` flat package (§3.6); gen-1 code deleted (engine modules, dead correlator classes, sample-data CLI, unmounted openwindow stubs, seven unused root deps); cross-cutting fixes: engine-wide `statement_timeout` (seconds→milliseconds conversion specified), `/test/*` routes gated behind test mode, explicit loopback binds everywhere | The deletion pass is the largest single change; it lands first so feature work starts from a clean baseline |
 | D12 | Testing & certification | The zero-mock claim is **scoped in writing**: `integration/` and certify are mock-free by construction (real subprocesses, real HTTP, real PG, real LLM, real checkpointer file, real MCP protocol); unit tests may inject deterministic doubles — but only via protocol/constructor/settings injection (§9.2), never `unittest.mock.patch`, never test access to privates; modules own their internals — cross-module access only through public accessors (v11 m-2: `concurrency_in_use()` owns the semaphore-private reach) | Stub-LLM unit tests mean RCA *quality* is verified only live — certify's live proof sections (HITL, CITATION, MCP CONTRACT, RECONCILE) exist precisely for that |
 | D13 | Observability boundary | Sentinel stays internally untraced; `trace_id`/`request_id` propagate through graph state into every structured log line and every store row (cross-service correlation by key, no span backend); tool invocations log `{tool, risk, approval_id, duration_ms, is_error}` | Debugging a bad RCA means reading structured logs + store rows instead of a trace waterfall — acceptable at reference-system incident volumes; OTel deferred with trigger (§15) |

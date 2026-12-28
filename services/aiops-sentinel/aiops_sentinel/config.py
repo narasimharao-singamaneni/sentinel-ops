@@ -75,6 +75,16 @@ class Settings(BaseSettings):
     # D4 — approval rows expire; an expired approval can never execute.
     APPROVAL_TTL_MINUTES: int = 30
 
+    # approval-expiry-settlement D3 — the approval sweep's period. Startup
+    # pass runs REGARDLESS (restart recovery is instant, not timer-bound);
+    # this knob only bounds how long a newly expired row waits for its
+    # settle-and-resume while the process lives. <= 0 disables the periodic
+    # task (startup still sweeps) — an operator opt-out, not a boot error:
+    # unlike the halving floor, disabling the timer degrades latency, never
+    # correctness (rows still settle on the next restart or a late claim's
+    # follow-up read).
+    APPROVAL_SWEEP_INTERVAL_SECONDS: int = 60
+
     # D14 — per-attempt side-effect budget; timeout -> UNKNOWN, never a
     # blind retry.
     TOOL_TIMEOUT_SECONDS: float = 10.0

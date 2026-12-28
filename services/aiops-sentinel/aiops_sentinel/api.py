@@ -4,19 +4,23 @@ Lifespan order (design, verbatim): preflight fail-fast BEFORE serving
 (D1) -> store open -> saver construct + setup() (strict serde, D4 rule 5;
 setup BEFORE any prune — langgraph#8549) -> retention prunes -> startup
 crash-window sweep (D14) -> RAG index build (D5, best-effort per source)
--> graph compile (5.3) -> in-process MCP client -> session manager run()
-(D6). The endpoints land in 5.4; the graph lives at ``app.state.graph``.
+-> graph compile (5.3) -> approval sweep startup pass + periodic task
+(approval-expiry-settlement D3 — startup recovery is instant, the timer
+only bounds in-life latency) -> in-process MCP client -> session manager
+run() (D6). The endpoints land in 5.4; the graph lives at
+``app.state.graph``.
 """
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import json
 import logging
 import sys
 import uuid
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from datetime import datetime, timezone
 from typing import Any, Literal
 
@@ -29,6 +33,7 @@ from langgraph.types import Command
 from mcp.client.client import Client
 from pydantic import BaseModel
 
+from aiops_sentinel.approval_sweep import run_approval_sweep
 from aiops_sentinel.config import Settings, get_settings
 from aiops_sentinel.graph.state import (
     AcknowledgeRequest,
@@ -85,9 +90,36 @@ from aiops_sentinel.tools.models import ExecuteRemediationIn
 from aiops_sentinel.tools.registry import ToolDeps, ToolError, build_registry
 
 
+async def _approval_sweep_loop(
+    db: aiosqlite.Connection, graph: CompiledStateGraph, interval_seconds: int
+) -> None:
+    """The periodic approval sweep (approval-expiry-settlement D3). Sleep
+    FIRST — the startup pass already ran in lifespan, so a fresh boot does
+    not double-sweep. Catch-all per pass: a raising sweep is logged and the
+    loop continues — a background task exception must never take the app
+    down (design, Risks). CancelledError is BaseException: the sweep's
+    per-row guards never swallow it, so shutdown cancellation reaps cleanly.
+    """
+    while True:
+        await asyncio.sleep(interval_seconds)
+        try:
+            counts = await run_approval_sweep(db, graph)
+            if any(counts.values()):
+                log.info(
+                    "approval sweep: %s",
+                    ", ".join(f"{k}={v}" for k, v in counts.items()),
+                )
+        except Exception as exc:  # noqa: BLE001 — the loop outlives any one fault
+            log.warning("approval sweep failed (%r) — continuing", exc)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     settings: Settings = get_settings()
+    # approval-expiry-settlement D3 — the periodic sweep task handle;
+    # initialized here so the finally's cancel-and-reap is safe even if
+    # boot fails before the task exists.
+    sweep_task: asyncio.Task | None = None
 
     # D1 — fail fast BEFORE serving: an unserved model must never boot into
     # silent fallback-everything mode (the v1 H1 disease).
@@ -181,8 +213,50 @@ async def lifespan(app: FastAPI):
                 http=http,
                 settings=settings,
             )
+
+            # approval-expiry-settlement D3 — startup pass: a restart
+            # settles the parked backlog INSTANTLY (the periodic timer only
+            # bounds in-life latency, never recovery). Never blocks boot:
+            # a raising sweep is logged and serving continues — same
+            # posture as the RAG index build above.
+            try:
+                counts = await run_approval_sweep(db, app.state.graph)
+                if any(counts.values()):
+                    print(
+                        "sentinel startup: approval sweep "
+                        f"({counts['settled']} settled, {counts['resumed']} resumed, "
+                        f"{counts['skipped']} skipped, {counts['failed']} failed)",
+                        file=sys.stderr,
+                    )
+            except Exception as exc:
+                print(
+                    f"sentinel startup: approval sweep failed (degraded): {exc}",
+                    file=sys.stderr,
+                )
+
+            # The periodic task (D3): <= 0 disables it — the startup pass
+            # above still ran. Cancelled BEFORE the saver connection closes
+            # (below), so an in-flight resume can never run under a closed
+            # connection on the normal shutdown path.
+            if settings.APPROVAL_SWEEP_INTERVAL_SECONDS > 0:
+                sweep_task = asyncio.create_task(
+                    _approval_sweep_loop(
+                        db, app.state.graph, settings.APPROVAL_SWEEP_INTERVAL_SECONDS
+                    )
+                )
             yield
+            if sweep_task is not None:
+                sweep_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await sweep_task
     finally:
+        # Idempotent guard for the exception path (yield raised -> the
+        # cancel above never ran): cancel + reap before the store closes.
+        # A second cancel of a done/cancelled task is a no-op.
+        if sweep_task is not None:
+            sweep_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await sweep_task
         await http.aclose()
         await db.close()
 
@@ -1075,7 +1149,9 @@ async def acknowledge_core(
     ALREADY_DECIDED (the row's current status rides in the detail).
 
     It NEVER resumes the graph — the interrupted thread stays parked in the
-    checkpointer until its TTL sweep — and NEVER writes incident status:
+    checkpointer until the approval sweep recovers it
+    (approval-expiry-settlement; the sweep is the ONLY resumer of settled
+    rows) — and NEVER writes incident status:
     the graph's execute node is the sole incident-status writer (D9).
 
     The HTTP endpoint and the CLI's ``acknowledge`` subcommand share this
@@ -1100,7 +1176,8 @@ async def acknowledge_core(
             status="ACKNOWLEDGED",
             detail=(
                 f"handled manually by {body.acknowledged_by} — no execution "
-                "was approved; the graph stays parked until its TTL sweep"
+                "was approved; the graph stays parked until the approval "
+                "sweep recovers it"
             ),
         )
     # Claim MISSED — disambiguate with one follow-up read; never resume.

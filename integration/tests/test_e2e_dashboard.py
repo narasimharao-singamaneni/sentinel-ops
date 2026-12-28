@@ -1,12 +1,14 @@
 """E2E dashboard live render.
 
 +v: a seeded real-LLM incident renders on the live GET /dashboard/ HTML with
-its root-cause text, its incident row, and its roi time-saved value. v2 roi
+its root-cause text, its incident row, and its roi lifecycle story. v2 roi
 note: the roi partial still renders v1 field names — runbook_class,
 breakdown and tool_time_minutes are absent from v2's RoiReport, so those
-lines degrade to "unknown"/empty/"unavailable"; only time_saved_minutes
-survives, and this test asserts only what v2 guarantees (template mismatch
-flagged in tasks.md 6.1's note).
+lines degrade to "unknown"/empty/"unavailable" (template mismatch flagged in
+tasks.md 6.1's note). approval-expiry-settlement note: the seed terminalizes
+as MANUAL_REVIEW (SEED_SERVICE fails build_dry_run), so the card renders the
+outcome line INSTEAD of a time-saved headline — the savings value appears
+nowhere on the page.
 -v: the dashboard on an empty database renders 200 with zeroed counts (never
 a 500). The empty-state assertions engage whenever the live session's database
 is actually empty (always true when this file is run as its documented
@@ -64,9 +66,16 @@ async def test_dashboard_live_render_contains_incident_and_roi(live_stack: dict)
     body = page.text
     assert html.escape(incident["root_cause"]) in body, "live HTML must contain the incident's root cause"
     assert incident["target_resource"] in body
-    # time_saved_minutes is the ONE v1 roi field v2's RoiReport still carries;
-    # the roi partial renders it through the mins2 filter (2 decimals).
-    assert f"{float(roi['time_saved_minutes']):.2f} min" in body, "time-saved card must show the saved minutes"
+    # approval-expiry-settlement: the seed terminalizes as MANUAL_REVIEW (the
+    # docstring of seed_terminal_incident says so), so the card tells the
+    # lifecycle story — the outcome line REPLACES the savings headline and
+    # the saved minutes appear nowhere (the pre-change contract rendered
+    # time_saved_minutes through the mins2 filter here).
+    assert roi.get("outcome") == "manual_review", f"seed must terminalize manual_review: {roi}"
+    assert "manual review \u2014 not executed" in body, "the outcome line must render on the card"
+    assert (
+        f"{float(roi['time_saved_minutes']):.2f} min" not in body
+    ), "a non-executed outcome suppresses the savings figure"
     assert (
         f'class="incident-row" data-id="{incident["id"]}" data-status="{incident["status"]}"' in body
     ), "live HTML must render the incident row"

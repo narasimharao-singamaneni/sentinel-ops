@@ -14,7 +14,12 @@
     {% with conf=roi.adjustment_factors.confidence_adjustment %}
     <div class="roi-line roi-adj"><span>adj &middot; confidence credit</span><span class="roi-value">{% if conf|is_number %}{{ conf|mins2 }} min{% else %}&mdash;{% endif %}</span></div>
     {% endwith %}
-    {% if roi.time_saved_minutes|is_number %}
+    {% if roi.outcome and roi.outcome != "executed" %}
+    {# approval-expiry-settlement D4/D5: a non-executed outcome replaces the
+       savings headline with the lifecycle line. A roi WITHOUT an outcome key
+       is a legacy executed row and keeps the headline (the D4 legacy rule). #}
+    <div class="roi-line roi-outcome"><span>outcome</span><span class="roi-value">{{ roi.outcome|outcome_label }}</span></div>
+    {% elif roi.time_saved_minutes|is_number %}
     <div class="roi-line roi-saved{% if roi.time_saved_minutes|is_negative %} roi-negative{% endif %}">
         <span>time saved{% if roi.time_saved_minutes|is_negative %} <span class="warn-glyph" aria-hidden="true">&#9888;</span>{% endif %}</span>
         <span class="roi-value">{{ roi.time_saved_minutes|mins2 }} min</span>
@@ -23,6 +28,11 @@
     <div class="roi-line roi-saved"><span>time saved</span><span class="roi-value">unavailable</span></div>
     {% endif %}
 </div>
+{% elif policy_mode == "APPROVAL_REQUIRED" and status != "EXECUTED" %}
+{# No ROI yet and the policy gate demanded approval: the incident is
+   awaiting a decision, not missing a measurement — say so (the sweep
+   settles expiry; until then this is the honest pending state). #}
+<div class="roi-card roi-unavailable"><span class="roi-value">pending approval &mdash; no decision yet</span></div>
 {% else %}
 <div class="roi-card roi-unavailable"><span class="roi-value">time saved: unavailable</span></div>
 {% endif %}

@@ -320,14 +320,24 @@ def _incidents_payload(incidents) -> list[dict]:
 
 
 def _total_time_saved(incidents) -> float:
-    """Cumulative time saved; roi = null contributes 0 (never 500)."""
+    """Cumulative time saved — EXECUTED outcomes only (approval-expiry-
+    settlement D5). roi = null contributes 0 (never 500). A roi WITHOUT an
+    ``outcome`` key is a legacy executed row and keeps counting (D4's legacy
+    rule — the demo's executed incidents never stop counting). Non-executed
+    outcomes contribute 0: the analysis was real (agent time stays on the
+    card) but the remediation never ran, so the headline must not sum
+    phantom minutes."""
     total = 0.0
     for inc in incidents:
         roi = inc.roi
-        if isinstance(roi, dict):
-            saved = roi.get("time_saved_minutes")
-            if isinstance(saved, (int, float)):
-                total += float(saved)
+        if not isinstance(roi, dict):
+            continue
+        outcome = roi.get("outcome")
+        if outcome is not None and outcome != "executed":
+            continue
+        saved = roi.get("time_saved_minutes")
+        if isinstance(saved, (int, float)):
+            total += float(saved)
     return total
 
 

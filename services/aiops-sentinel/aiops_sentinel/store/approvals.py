@@ -183,6 +183,42 @@ async def expire_pending_approval(
     return cur.rowcount == 1
 
 
+async def list_expired_pending_approvals(
+    db: aiosqlite.Connection, *, now_text: str | None = None
+) -> list[dict]:
+    """PENDING rows past their TTL — the sweep's settle scope
+    (approval-expiry-settlement task 1.3). The boundary MATCHES the claim's
+    own clock comparison: the claim lands on ``expires_at > now``, so
+    ``expires_at == now`` is already a claim miss — the sweep settles on
+    ``expires_at <= now``. APPROVED/REJECTED/AUTO_APPROVED/ACKNOWLEDGED/
+    EXPIRED rows are never selected (status-pinned WHERE)."""
+    now = now_text or utc_now_text()
+    cur = await db.execute(
+        "SELECT * FROM approval_requests "
+        "WHERE status = 'PENDING' AND expires_at <= ? ORDER BY created_at ASC",
+        (now,),
+    )
+    return [dict(r) for r in await cur.fetchall()]
+
+
+async def list_thread_recovery_candidates(
+    db: aiosqlite.Connection,
+) -> list[dict]:
+    """Terminal-but-decided rows whose thread may still be parked at the
+    gate interrupt — the sweep's recover scope (D6): EXPIRED (settled by
+    the claim-miss path, the sweep itself, or a past life) AND ACKNOWLEDGED
+    (``acknowledge_core`` explicitly leaves the graph parked — skipping it
+    would mint new zombies). Whether the thread IS parked is the checkpoint
+    question, answered by the caller via ``aget_state``; this query only
+    scopes the rows. APPROVED/REJECTED rows are deliberately absent: their
+    resumes are owned by the execute endpoint's claim path."""
+    cur = await db.execute(
+        "SELECT * FROM approval_requests "
+        "WHERE status IN ('EXPIRED', 'ACKNOWLEDGED') ORDER BY created_at ASC"
+    )
+    return [dict(r) for r in await cur.fetchall()]
+
+
 async def prune_approvals(
     db: aiosqlite.Connection, *, retention_days: int
 ) -> int:

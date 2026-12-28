@@ -19,7 +19,9 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from aiops_sentinel.graph.state import (
+    ApprovalDecision,
     Correlation,
+    ExecutionRecord,
     GraphState,
     PolicyDecision,
     RCAResult,
@@ -44,6 +46,8 @@ def _state(
     event_timestamp: datetime | None = None,
     policy: PolicyDecision | None = None,
     thread_id: str = THREAD,
+    approval: ApprovalDecision | None = None,
+    execution: ExecutionRecord | None = None,
 ) -> GraphState:
     """A finalize-shaped state: rca + correlation always present (the graph
     topology guarantees them by the time finalize runs). No citations ->
@@ -64,6 +68,8 @@ def _state(
             reasoning="cache counters show exhaustion",
         ),
         policy=policy,
+        approval=approval,
+        execution=execution,
         received_at=received_at or datetime.now(timezone.utc),
     )
 
@@ -166,3 +172,86 @@ async def test_roi_approval_wait_still_subtracted(db) -> None:
     roi = await compute_roi(db, state)
     assert roi.approval_wait_seconds == pytest.approx(40.0, abs=2.0)
     assert roi.agent_seconds == pytest.approx(5.0, abs=3.0)  # 45s wall - 40s wait
+
+
+# ---------------------------------------------------------------------------
+# approval-expiry-settlement D4 — the outcome derivation matrix
+# ---------------------------------------------------------------------------
+
+
+async def test_roi_outcome_derivation_matrix(db) -> None:
+    """All five outcomes derive from state the graph already carries, and
+    NOTHING ELSE MOVES: the payloads are byte-identical apart from
+    ``outcome``. The pins that make byte-identity possible: a future
+    ``received_at`` floors agent_seconds at 0 (D1's own floor), the row's
+    ``created_at == decided_at`` keeps approval_wait at 0 wherever the row
+    is read, and the execution record carries no duration (tool_seconds 0
+    in every case). The estimate inputs are constant by construction —
+    fallback base, one signature, one service, conf 0.9."""
+    now = datetime.now(timezone.utc)
+    later = now + timedelta(hours=1)  # agent_seconds == 0.0 in every case
+    approval_policy = PolicyDecision(
+        mode="APPROVAL_REQUIRED",
+        risk_class="high",
+        reasons=["reset_pool is high risk — approval required (D8)"],
+    )
+    # One row serves the APPROVAL_REQUIRED cases: decided == created -> the
+    # wait term is 0.0 whether the state claims a decision or not.
+    await insert_approval_if_absent(
+        db,
+        thread_id=THREAD,
+        incident_fp="f" * 16,
+        service="person-api",
+        action="reset_pool",
+        target="person-api",
+        risk_class="high",
+        confidence=0.9,
+        mode="approval",
+        status="REJECTED",
+        created_at=_ts(now),
+        decided_at=_ts(now),
+    )
+    execution = ExecutionRecord(
+        execution_id="att-matrix",
+        operation_id="op-matrix",
+        attempt_no=1,
+        thread_id=THREAD,
+        incident_fp="f" * 16,
+        action="reset_pool",
+        target="person-api",
+        mode="approved",
+        status="SUCCEEDED",
+        model="stub",
+        started_at=now,
+    )  # duration_ms None -> tool_seconds 0.0 in every case
+    cases = {
+        "executed": _state(
+            received_at=later, policy=approval_policy, execution=execution
+        ),
+        "rejected": _state(
+            received_at=later,
+            policy=approval_policy,
+            approval=ApprovalDecision(approved=False, approved_by="operator@test"),
+        ),
+        "manual_review": _state(
+            received_at=later, policy=PolicyDecision(mode="MANUAL_REVIEW")
+        ),
+        # The sweep-settled shape: the defensive path stamped approval None
+        # (nodes.py) — APPROVAL_REQUIRED with no claimed decision IS expired.
+        "expired": _state(received_at=later, policy=approval_policy),
+        "not_executed": _state(received_at=later),  # the else-branch catch-all
+    }
+    payloads: dict[str, dict] = {}
+    for expected, state in cases.items():
+        roi = await compute_roi(db, state)
+        assert roi.outcome == expected, f"derivation gave {roi.outcome!r}"
+        payloads[expected] = {
+            k: v for k, v in roi.model_dump().items() if k != "outcome"
+        }
+    for name, payload in payloads.items():
+        assert payload == payloads["executed"], f"{name} moved a non-outcome field"
+    # The pinned constants: identical numbers everywhere, savings intact —
+    # suppression is presentation-side (D5), never at computation.
+    assert payloads["executed"]["time_saved_minutes"] == pytest.approx(
+        FALLBACK_BASE_MINUTES + 54.0
+    )

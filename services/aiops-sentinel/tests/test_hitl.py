@@ -73,11 +73,17 @@ def approval_llm(cid: str | None = None) -> StubLLM:
     return StubLLM(output=rca_output("reset_pool", 0.9, citations=citations))
 
 
-async def _pause(db, settings, http, llm, **kwargs):
-    """Invoke to the interrupt; returns (graph, cfg, out, snapshot)."""
+async def _pause(db, settings, http, llm, *, state=None, **kwargs):
+    """Invoke to the interrupt; returns (graph, cfg, out, snapshot).
+    ``state`` replaces the default input (approval_state) — e.g. an aged
+    ``received_at`` for honest-timing tests."""
     graph_ctx = open_graph(db, settings, http, llm, **kwargs)
     graph, cfg = await graph_ctx.__aenter__()
-    out = await graph.ainvoke(approval_state(), config=cfg, durability=DURABILITY)
+    out = await graph.ainvoke(
+        state if state is not None else approval_state(),
+        config=cfg,
+        durability=DURABILITY,
+    )
     assert "__interrupt__" in out, "expected the gate to pause"
     snap = await graph.aget_state(cfg)
     return graph_ctx, graph, cfg, out, snap

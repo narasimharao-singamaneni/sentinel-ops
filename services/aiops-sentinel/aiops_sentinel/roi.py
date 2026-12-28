@@ -136,6 +136,34 @@ def _estimate(
     }
 
 
+def _derive_outcome(state: GraphState) -> str:
+    """The D4 derivation — pure over the state the graph already carries
+    (no gate return-value change):
+
+    - execution present                        -> ``executed``
+    - claimed ``approved == False``            -> ``rejected``
+    - MANUAL_REVIEW policy                    -> ``manual_review``
+    - APPROVAL_REQUIRED without a claimed      -> ``expired``
+      decision (incl. sweep-settled)
+    - else                                    -> ``not_executed``
+
+    The sweep-settled case needs no identity check: the gate's defensive
+    path (nodes.py) stamps ``approval: None`` for any non-APPROVED/REJECTED
+    row — the sweep's synthetic decision is validated at the interrupt
+    boundary but NEVER lands in state — so a sweep resume arrives here as
+    APPROVAL_REQUIRED + no claimed decision. A claimed rejection is always
+    a human's: it lands only when the gate read a REJECTED row back."""
+    if state.execution is not None:
+        return "executed"
+    if state.approval is not None and not state.approval.approved:
+        return "rejected"
+    if state.policy is not None and state.policy.mode == "MANUAL_REVIEW":
+        return "manual_review"
+    if state.policy is not None and state.policy.mode == "APPROVAL_REQUIRED":
+        return "expired"
+    return "not_executed"
+
+
 async def compute_roi(db: aiosqlite.Connection, state: GraphState) -> RoiReport:
     """Build the report; the caller (finalize) owns the write-back status.
     Graph topology guarantees ``rca`` and ``correlation`` are present by
@@ -182,6 +210,10 @@ async def compute_roi(db: aiosqlite.Connection, state: GraphState) -> RoiReport:
         time_saved_minutes=round(estimate - agent_seconds / 60.0, 2),
         adjustment_factors=adjustments,
         writeback_status="not_attempted",
+        # D4/D5: the formula above runs for EVERY outcome; the outcome
+        # only stamps what the lifecycle was, so the card can suppress the
+        # savings headline for non-executed rows without zeroing anything.
+        outcome=_derive_outcome(state),
     )
 
 

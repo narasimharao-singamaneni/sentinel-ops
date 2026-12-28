@@ -573,9 +573,13 @@ class TestV3DarkControlDesk:
 LEGACY_ROI = {"manual_estimate_minutes": 30, "tool_time_minutes": 2}
 
 
-def _render_roi(roi):
-    """Render the ROI card partial exactly as the row template includes it."""
-    return get_template("incidents/_incident_roi.html").render({"roi": roi})
+def _render_roi(roi, policy_mode=None, status=None):
+    """Render the ROI card partial exactly as the row template includes it
+    (approval-expiry-settlement 4.1: the include now also passes the
+    incident's policy_mode and status for the pending-approval branch)."""
+    return get_template("incidents/_incident_roi.html").render(
+        {"roi": roi, "policy_mode": policy_mode, "status": status}
+    )
 
 
 def _roi_values(html):
@@ -692,6 +696,104 @@ class TestRoiFirstPaintParity:
         assert "> min</span>" not in content
         assert "> s</span>" not in content
         assert "unavailable" in content
+
+
+# ---------------------------------------------------------------------------
+# approval-expiry-settlement D4/D5 — the outcome-aware ROI card
+# ---------------------------------------------------------------------------
+
+# The five-way matrix: executed keeps the headline; the four non-executed
+# outcomes replace it with the lifecycle line; outcome-absent IS executed
+# (D4's legacy rule); roi-less splits into pending-approval vs unavailable.
+EXECUTED_ROI = dict(MEASURED_ROI, outcome="executed")
+EXPIRED_ROI = dict(MEASURED_ROI, outcome="expired")
+REJECTED_ROI = dict(MEASURED_ROI, outcome="rejected")
+MANUAL_REVIEW_ROI = dict(MEASURED_ROI, outcome="manual_review")
+NOT_EXECUTED_ROI = dict(MEASURED_ROI, outcome="not_executed")
+
+
+@pytest.mark.django_db
+class TestRoiOutcomeBranches:
+    def test_executed_outcome_keeps_the_savings_headline(self):
+        html = _render_roi(EXECUTED_ROI)
+        assert "roi-outcome" not in html
+        assert "89.99 min" in _roi_values(html)
+
+    def test_legacy_roi_without_outcome_renders_as_executed(self):
+        """D4's legacy rule: a roi row with NO outcome key (written before
+        this change — the demo's executed incidents) renders byte-identically
+        to an explicit ``outcome: "executed"`` — headline included."""
+        assert _roi_values(_render_roi(MEASURED_ROI)) == _roi_values(
+            _render_roi(EXECUTED_ROI)
+        )
+        assert _render_roi(MEASURED_ROI) == _render_roi(EXECUTED_ROI)
+
+    @pytest.mark.parametrize(
+        ("roi", "label"),
+        [
+            (EXPIRED_ROI, "approval expired \u2014 not executed"),
+            (REJECTED_ROI, "rejected \u2014 not executed"),
+            (MANUAL_REVIEW_ROI, "manual review \u2014 not executed"),
+            (NOT_EXECUTED_ROI, "not executed"),
+        ],
+    )
+    def test_non_executed_outcome_replaces_the_headline(self, roi, label):
+        """D5: the lifecycle line replaces the savings HEADLINE; agent time
+        stays visible (that work was real) and the savings number itself
+        never renders — no phantom minutes celebrated."""
+        html = _render_roi(roi)
+        assert "roi-outcome" in html
+        assert label in html
+        assert "time saved" not in html  # the headline is suppressed
+        assert "89.99" not in html  # the number is not rendered either
+        # The audit-trail lines survive: the work's real cost is on the card.
+        values = _roi_values(html)
+        assert "42.5 s" in values  # agent time kept
+        assert "90.00 min" in values  # manual base kept
+
+    def test_unknown_outcome_renders_the_raw_string(self):
+        """A future outcome the labels don't know yet renders its raw value —
+        never a blank, never a wrong label."""
+        html = _render_roi(dict(MEASURED_ROI, outcome="quantum_resolved"))
+        assert "quantum_resolved" in html
+        assert "time saved" not in html
+
+    def test_roi_less_approval_required_renders_pending_message(self):
+        """No ROI + APPROVAL_REQUIRED + not executed: the incident awaits a
+        decision — the pending message, not the 'unavailable' measurement
+        story. (The card reuses the muted roi-unavailable CSS class; the
+        assertion is on the displayed text, not the class name.)"""
+        html = _render_roi(None, policy_mode="APPROVAL_REQUIRED", status="NEW")
+        assert "pending approval" in html
+        assert "no decision yet" in html
+        assert "time saved: unavailable" not in html
+
+    def test_roi_less_executed_approval_falls_back_to_unavailable(self):
+        """APPROVAL_REQUIRED + EXECUTED with no roi is not pending — the
+        defensive fallback keeps 'unavailable'."""
+        html = _render_roi(None, policy_mode="APPROVAL_REQUIRED", status="EXECUTED")
+        assert "time saved: unavailable" in html
+        assert "pending approval" not in html
+
+    def test_roi_less_legacy_incident_keeps_unavailable(self):
+        """No policy (pre-v3 incident) or MANUAL_REVIEW policy: the
+        unchanged 'unavailable' card — the pending branch is approval-only."""
+        assert _roi_values(_render_roi(None)) == ["time saved: unavailable"]
+        assert _roi_values(
+            _render_roi(None, policy_mode="MANUAL_REVIEW", status="NEW")
+        ) == ["time saved: unavailable"]
+
+    def test_dashboard_first_paint_outcome_line_end_to_end(self, client):
+        """The full page: an expired-outcome incident (the sweep's write-back
+        shape — NEW status, ROI stamped, no savings) renders the lifecycle
+        line and no 'time saved' headline for that row."""
+        _seed_rca_incident(
+            roi=EXPIRED_ROI, policy_mode="APPROVAL_REQUIRED",
+            policy_reason="reset_pool is high risk",
+        )
+        content = client.get("/dashboard/").content.decode()
+        assert "approval expired" in content
+        assert "roi-outcome" in content
 
 
 # ---------------------------------------------------------------------------

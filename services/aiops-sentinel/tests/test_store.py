@@ -29,6 +29,8 @@ from aiops_sentinel.store.approvals import (
     get_approval,
     insert_approval_if_absent,
     list_approvals,
+    list_expired_pending_approvals,
+    list_thread_recovery_candidates,
     prune_approvals,
 )
 from aiops_sentinel.store.db import parse_utc, utc_now_text
@@ -237,6 +239,63 @@ async def test_acknowledge_claim_uses_the_same_statement(db, seed_approval, ts):
     assert row["status"] == "ACKNOWLEDGED"
     assert row["approved_by"] == "ack@test"
     assert row["note"] == "fixed by hand"
+
+
+# ---------------------------------------------------------------------------
+# Sweep scope queries (approval-expiry-settlement task 1.3)
+# ---------------------------------------------------------------------------
+
+
+async def test_list_expired_pending_ttl_boundary_and_status_pin(db, seed_approval, ts):
+    """The settle scope: PENDING past TTL — and the boundary MATCHES the
+    claim's clock (claim lands on ``expires_at > now``, so ``== now`` is
+    already a miss and the sweep settles it). Every decided status is
+    pinned out of the WHERE."""
+    aged = _thread("s")
+    await seed_approval(thread_id=aged, status="PENDING",
+                        created_at=ts(-3600), expires_at=ts(-60))
+    boundary = _thread("t")
+    await seed_approval(thread_id=boundary, status="PENDING",
+                        created_at=ts(-3600), expires_at=ts(-60))
+    live = _thread("u")
+    await seed_approval(thread_id=live, status="PENDING",
+                        created_at=ts(-60), expires_at=ts(1800))
+    decided = _thread("v")
+    await seed_approval(thread_id=decided)  # APPROVED
+    auto = _thread("w")
+    await seed_approval(thread_id=auto, status="AUTO_APPROVED",
+                        expires_at=ts(-60))  # aged, but AUTO_APPROVED
+    rejected = _thread("x")
+    await seed_approval(thread_id=rejected, status="REJECTED",
+                        expires_at=ts(-60))
+
+    now = ts(-60)  # injected clock — the boundary row's exact expires_at
+    selected = await list_expired_pending_approvals(db, now_text=now)
+    ids = {r["thread_id"] for r in selected}
+    assert ids == {aged, boundary}  # expires_at <= now, PENDING only
+
+
+async def test_list_thread_recovery_candidates_scope(db, seed_approval, ts):
+    """The recover scope (D6): EXPIRED and ACKNOWLEDGED only. PENDING stays
+    out (the settle pass owns it); APPROVED/REJECTED resumes belong to the
+    execute endpoint's claim path; AUTO_APPROVED executes inline."""
+    expired = _thread("y")
+    await seed_approval(thread_id=expired, status="EXPIRED",
+                        created_at=ts(-300), decided_at=ts(-200))
+    acked = _thread("z")
+    await seed_approval(thread_id=acked, status="ACKNOWLEDGED",
+                        created_at=ts(-200), decided_at=ts(-100),
+                        approved_by="ack@test")
+    pending = _thread("aa")
+    await seed_approval(thread_id=pending, status="PENDING",
+                        created_at=ts(-150), expires_at=ts(1800))
+    approved = _thread("ab")
+    await seed_approval(thread_id=approved)  # APPROVED
+    auto = _thread("ac")
+    await seed_approval(thread_id=auto, status="AUTO_APPROVED")
+
+    selected = await list_thread_recovery_candidates(db)
+    assert [r["thread_id"] for r in selected] == [expired, acked]  # oldest first
 
 
 # ---------------------------------------------------------------------------

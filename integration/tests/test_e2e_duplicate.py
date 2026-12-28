@@ -96,7 +96,9 @@ async def test_identical_event_twice_yields_one_incident(live_stack: dict):
         )
         assert str(d2["incident_id"]) == incident_id, (
             "the second identical event must reference the EXISTING incident "
-            f"(openwindow's guard fired): {d2['incident_id']} != {incident_id}"
+            f"(openwindow's guard fired): {d2['incident_id']} != {incident_id} | "
+            f"root_cause #1: {identity[:300]!r} | root_cause #2: "
+            f"{d2.get('root_cause', '<absent>')[:300]!r}"
         )
 
         # Out-of-band: exactly the rows this run created under the guard's

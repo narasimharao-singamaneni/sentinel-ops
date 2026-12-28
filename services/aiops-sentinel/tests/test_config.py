@@ -112,3 +112,24 @@ def test_relative_env_override_anchors_to_service_root(
 
     monkeypatch.setenv("SENTINEL_STATE_DB_PATH", str(tmp_path / "abs.sqlite"))
     assert Settings().STATE_DB_PATH == tmp_path / "abs.sqlite"
+
+
+# ---------------------------------------------------------------------------
+# approval-expiry-settlement D3 — the sweep interval knob
+# ---------------------------------------------------------------------------
+
+
+def test_sweep_interval_default_and_disable_semantics() -> None:
+    """Default 60s (TTL is 30 minutes — 60s granularity is ample). <= 0 is
+    a VALID value that disables the periodic task (startup still runs):
+    the knob is an operator opt-out, never a boot error — disabling the
+    timer degrades settle latency, never correctness."""
+    assert Settings().APPROVAL_SWEEP_INTERVAL_SECONDS == 60
+    for disabled in (0, -1):
+        assert Settings(APPROVAL_SWEEP_INTERVAL_SECONDS=disabled).APPROVAL_SWEEP_INTERVAL_SECONDS == disabled
+
+
+def test_sweep_interval_env_path(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The production override path — SENTINEL_ prefix, per-knob.
+    monkeypatch.setenv("SENTINEL_APPROVAL_SWEEP_INTERVAL_SECONDS", "5")
+    assert Settings().APPROVAL_SWEEP_INTERVAL_SECONDS == 5

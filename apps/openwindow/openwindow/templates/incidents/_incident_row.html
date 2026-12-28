@@ -37,6 +37,6 @@
     </td>
     <td class="cell-time">{{ inc.created_at|date:"Y-m-d H:i" }} UTC</td>
     <td class="cell-roi">
-        {% include "incidents/_incident_roi.html" with roi=inc.roi %}
+        {% include "incidents/_incident_roi.html" with roi=inc.roi policy_mode=inc.policy_mode status=inc.status %}
     </td>
 </tr>

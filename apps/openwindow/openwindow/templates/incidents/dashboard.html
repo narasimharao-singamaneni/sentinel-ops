@@ -389,6 +389,11 @@
         .roi-adj .roi-value { color: var(--muted); }
         .roi-saved { border-top: 1px solid var(--border); margin-top: 4px; padding-top: 5px; }
         .roi-saved .roi-value { color: var(--new); }
+        /* Non-executed outcome (approval-expiry-settlement D5): the
+           lifecycle line REPLACES the savings headline — muted, never
+           success color. Legacy rows (no outcome key) keep the headline. */
+        .roi-outcome { border-top: 1px solid var(--border); margin-top: 4px; padding-top: 5px; }
+        .roi-outcome .roi-value { color: var(--muted); }
         /* Sign-aware: negative saved reads as a warning, never success. */
         .roi-negative { color: var(--warning); }
         .roi-negative .roi-value { color: var(--warning); }
@@ -600,9 +605,29 @@
             return '<div class="roi-line roi-adj"><span>' + label + '</span><span class="roi-value">' + shown + "</span></div>";
         }
 
-        function roiCardHtml(roi) {
+        // approval-expiry-settlement D4/D5 — the non-executed outcome labels
+        // (mirrors incident_extras.OUTCOME_LABELS: the template is the first
+        // paint, this is the poll re-render; both must tell the same story).
+        var OUTCOME_LABELS = {
+            expired: "approval expired \u2014 not executed",
+            rejected: "rejected \u2014 not executed",
+            manual_review: "manual review \u2014 not executed",
+            not_executed: "not executed",
+        };
+
+        function roiUnavailableCard(text) {
+            return '<div class="roi-card roi-unavailable"><span class="roi-value">' + text + "</span></div>";
+        }
+
+        function roiCardHtml(inc) {
+            var roi = inc.roi;
             if (!roi) {
-                return '<div class="roi-card roi-unavailable"><span class="roi-value">time saved: unavailable</span></div>';
+                // No measurement yet: an APPROVAL_REQUIRED incident that has
+                // not executed is AWAITING A DECISION, not missing data.
+                if (inc.policy_mode === "APPROVAL_REQUIRED" && inc.status !== "EXECUTED") {
+                    return roiUnavailableCard("pending approval \u2014 no decision yet");
+                }
+                return roiUnavailableCard("time saved: unavailable");
             }
             var af = roi.adjustment_factors || {};
             var html = '<div class="roi-card"><div class="roi-title">knowledge-base baseline vs measured tool time</div>';
@@ -613,7 +638,14 @@
             html += adjLine("adj \u00b7 error signatures", af.signature_adjustment);
             html += adjLine("adj \u00b7 cross-service", af.service_adjustment);
             html += adjLine("adj \u00b7 confidence credit", af.confidence_adjustment);
-            if (roi.time_saved_minutes !== null && roi.time_saved_minutes !== undefined) {
+            if (roi.outcome && roi.outcome !== "executed") {
+                // Non-executed: the lifecycle line replaces the savings
+                // headline (D5 — suppression is presentation, the numbers
+                // above stay). A roi WITHOUT an outcome key is a legacy
+                // executed row and keeps the headline (D4 legacy rule).
+                html += '<div class="roi-line roi-outcome"><span>outcome</span><span class="roi-value">' +
+                    esc(OUTCOME_LABELS[roi.outcome] || roi.outcome) + "</span></div>";
+            } else if (roi.time_saved_minutes !== null && roi.time_saved_minutes !== undefined) {
                 var neg = Number(roi.time_saved_minutes) < 0;
                 html += '<div class="roi-line roi-saved' + (neg ? " roi-negative" : "") + '"><span>time saved' +
                     (neg ? ' <span class="warn-glyph" aria-hidden="true">&#9888;</span>' : "") +
@@ -673,7 +705,7 @@
                 '<td><details class="citations"><summary>evidence &amp; dry-run</summary><ul class="citation-list">' + citations + "</ul>" +
                 dryRun + '<div class="raw-log-slot"></div></details></td>' +
                 '<td class="cell-time">' + fmtDateTime(inc.created_at) + "</td>" +
-                '<td class="cell-roi">' + roiCardHtml(inc.roi) + "</td></tr>";
+                '<td class="cell-roi">' + roiCardHtml(inc) + "</td></tr>";
         }
 
         // --- v8 (M9 trim): on-demand raw log. The poll payload dropped the

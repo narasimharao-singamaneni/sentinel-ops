@@ -5,8 +5,13 @@
 
 **A real fault → a real local LLM root-causes it with verified citations → a human approves → real remediation executes → ROI is measured.** An end-to-end, self-hosted AIOps loop: no Docker, no cloud, no mocks in the verification path. Every service, the PostgreSQL database, and the LLM run on your machine.
 
-<!-- DEMO VIDEO: paste GitHub asset URL(s) for the Scenario A / B recordings here —
-     each URL on its own line, surrounded by blank lines, so GitHub renders a player. -->
+**Scenario A — DB timeout → root cause → human approval → executed remediation** (15s):
+
+https://github.com/user-attachments/assets/b4ec0d55-7a79-44de-aece-55dc554a1b31
+
+**Scenario B — saturation burst → duplicate harvest → reconciliation** (21s):
+
+https://github.com/user-attachments/assets/b88693d7-8f65-4030-ab4a-f397dd401278
 
 ## Prove it yourself in ~2 minutes
 
